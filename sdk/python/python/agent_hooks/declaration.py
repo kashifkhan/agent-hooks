@@ -28,6 +28,7 @@ The entry points are on :class:`~agent_hooks.InterceptionEmitter`:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import errno
 import json
@@ -39,9 +40,10 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Final
 
-from agent_hooks import _core
+from agent_hooks import canonical
 from agent_hooks._types import (
     DECLARATION_VERSION,
+    JCS_SHA256,
     SPEC_VERSION_DRAFT,
     SUPPORTED_DECLARATION_VERSIONS,
     ControlFailureNotice,
@@ -52,7 +54,12 @@ from agent_hooks._types import (
     require_spec_version,
 )
 from agent_hooks.approval import ApprovalResolver
-from agent_hooks.composition import CompositionConfig, CompositionProfile
+from agent_hooks.composition import (
+    CompositionConfig,
+    CompositionProfile,
+    OnApproval,
+    SynthesisPolicy,
+)
 from agent_hooks.context import AgentContext
 from agent_hooks.interceptor import Interceptor, ManagedInterceptor
 
@@ -68,6 +75,13 @@ MAX_ID_LEN: Final[int] = 64
 MAX_KIND_LEN: Final[int] = 128
 #: Longest ``exposure_bound`` and longest refusal detail.
 MAX_DETAIL_LEN: Final[int] = 512
+#: Most bindings one document may carry.
+MAX_BINDINGS: Final[int] = 256
+#: Largest timeout, in milliseconds (one hour).
+MAX_TIMEOUT_MS: Final[int] = 3_600_000
+#: Largest ``records.max_buffered``: 2^53 - 1 (§4.4's I-JSON bound), so
+#: every accepted declaration stays canonicalisable.
+MAX_BUFFERED_RECORDS: Final[int] = 9_007_199_254_740_991
 
 #: The §3.2 lifecycle floor: the smallest declared surface.
 FLOOR_POINTS: Final[frozenset[InterceptionPoint]] = frozenset(
@@ -137,6 +151,67 @@ _KNOB_VALUES: Final[dict[str, tuple[str, ...]]] = {
     "on_disagreement": ("deny", "approval"),
     "on_transform_conflict": ("deny", "approval"),
 }
+#: The contract version that introduced the ``on_error`` members
+#: (``configuration.failure`` and ``bindings[].on_error``). A document
+#: that declares an older version and carries them is refused as
+#: ``unknown_field``.
+_ON_ERROR_SINCE: Final[tuple[int, int]] = (1, 1)
+#: The closed ``on_error`` set (§6.3).
+_ON_ERROR_VALUES: Final[tuple[str, ...]] = ("deny", "continue")
+
+# ---- step 5: closed levels (§7.7.6) -------------------------------------------
+
+_ROOT_KEYS: Final[tuple[str, ...]] = (
+    "$schema",
+    "declaration",
+    "spec",
+    "id",
+    "host",
+    "configuration",
+    "surface",
+    "bindings",
+    "extensions",
+)
+_HOST_KEYS: Final[tuple[str, ...]] = ("name", "version")
+_CONFIGURATION_KEYS: Final[tuple[str, ...]] = (
+    "mode",
+    "composition",
+    "identity_provider",
+    "approval",
+    "posture",
+    "failure",
+    "timeouts",
+    "records",
+)
+_COMPOSITION_KEYS: Final[tuple[str, ...]] = (
+    "profile",
+    "on_approval",
+    "on_disagreement",
+    "on_transform_conflict",
+)
+_APPROVAL_KEYS: Final[tuple[str, ...]] = ("resolver", "redactor")
+_POSTURE_KEYS: Final[tuple[str, ...]] = ("tool_seam_host_error",)
+#: ``configuration.failure`` (§6.3, §7.7.3), introduced in 1.1.
+_FAILURE_KEYS: Final[tuple[str, ...]] = ("on_error",)
+_TIMEOUT_KEYS: Final[tuple[str, ...]] = ("interceptor_ms", "approval_resolver_ms")
+_RECORD_KEYS: Final[tuple[str, ...]] = ("max_buffered",)
+_SURFACE_KEYS: Final[tuple[str, ...]] = (
+    "interception_points",
+    "capabilities",
+    "profiles",
+    "buffered_output",
+    "exposure_bound",
+    "declaration_versions",
+)
+_BINDING_KEYS: Final[tuple[str, ...]] = ("id", "kind", "config", "at", "timeout_ms", "on_error")
+
+#: Detail for an integer token outside the I-JSON safe range. It names
+#: the constraint and never the value: the token may sit in ``config``.
+_INTEGER_DOMAIN_DETAIL: Final[str] = (
+    "integer exceeds 2^53 - 1 and has no RFC 8785 canonical form; "
+    "string-encode 64-bit values, see spec §4.4"
+)
+
 _KNOB_DEFAULTS: Final[dict[str, str]] = {
     "on_approval": "stop",
     "on_disagreement": "deny",
@@ -173,10 +248,14 @@ def _check_value_shape(value: Any, pointer: str = "", depth: int = 0) -> None:
     """Refuse a value the wire cannot carry before it is serialized: an
     object key that is not a string (``json.dumps`` would coerce it to
     text, so the value path would accept a document no JSON text can
-    carry) and nesting deeper than :data:`MAX_DEPTH` (the text path
-    refuses it in the core; here the walk stops at the bound, so
-    neither it nor ``json.dumps`` recurses past it). Raises
-    ``malformed`` naming the pointer of the offending container."""
+    carry), a string with no UTF-8 form (a lone surrogate, carried either
+    directly or as a ``\\uXXXX`` escape the JSON parser accepted but
+    strict UTF-8 cannot; the core's parser refuses this at parse time, so
+    it must not reach later checks as if it were an ordinary string), and
+    nesting deeper than :data:`MAX_DEPTH` (the text path refuses it in
+    the core; here the walk stops at the bound, so neither it nor
+    ``json.dumps`` recurses past it). Raises ``malformed`` naming the
+    pointer of the offending container or string."""
     if isinstance(value, dict):
         if depth + 1 > MAX_DEPTH:
             raise _too_deep(pointer)
@@ -187,17 +266,34 @@ def _check_value_shape(value: Any, pointer: str = "", depth: int = 0) -> None:
                     pointer,
                     "cannot serialize: object key is not a string",
                 )
+            _check_utf8_string(k, pointer)
             _check_value_shape(v, f"{pointer}/{_escape_pointer(k)}", depth + 1)
     elif isinstance(value, (list, tuple)):
         if depth + 1 > MAX_DEPTH:
             raise _too_deep(pointer)
         for i, v in enumerate(value):
             _check_value_shape(v, f"{pointer}/{i}", depth + 1)
+    elif isinstance(value, str):
+        _check_utf8_string(value, pointer)
+
+
+def _check_utf8_string(value: str, pointer: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _single(
+            DeclarationErrorClass.MALFORMED, pointer, "document is not valid UTF-8"
+        ) from None
 
 
 def _escape_pointer(token: str) -> str:
     """RFC 6901 token escaping."""
     return token.replace("~", "~0").replace("/", "~1")
+
+
+def _ptr(parent: str, key: str) -> str:
+    """``parent`` with one more RFC 6901 segment appended."""
+    return f"{parent}/{_escape_pointer(key)}"
 
 
 def _q(s: str) -> str:
@@ -299,29 +395,28 @@ class DeclarationError(ValueError):
         """``declaration_error:<class>``, the value that crosses the FFI."""
         return self.error_class.code
 
-    @classmethod
-    def _from_core(cls, e: Exception) -> DeclarationError:
-        """Rebuild from an ``AgentHooksCoreError`` whose ``.code`` is a
-        ``declaration_error:*`` string and whose ``.detail`` is the
-        core's JSON ``{"findings": [...], "accepted": [...]}``."""
-        code = str(getattr(e, "code", ""))
-        detail = str(getattr(e, "detail", ""))
-        try:
-            obj = json.loads(detail)
-        except ValueError:
-            obj = {}
-        findings = [
-            Finding(pointer=str(f.get("pointer", "")), detail=str(f.get("detail", "")))
-            for f in obj.get("findings", [])
-            if isinstance(f, dict)
-        ]
-        if not findings:
-            findings = [Finding(pointer="", detail=detail)]
-        return cls(code, findings, [str(a) for a in obj.get("accepted", [])])
-
 
 def _single(error_class: DeclarationErrorClass, pointer: str, detail: str) -> DeclarationError:
     return DeclarationError(error_class, Finding(pointer=pointer, detail=_truncate(detail)))
+
+
+def _many(error_class: DeclarationErrorClass, findings: list[Finding]) -> DeclarationError:
+    return DeclarationError(
+        error_class, [Finding(pointer=f.pointer, detail=_truncate(f.detail)) for f in findings]
+    )
+
+
+def _version_error(detail: str, accepted: Sequence[str]) -> DeclarationError:
+    """``version_unsupported`` at ``/declaration``, the detail appended
+    with the accepted set (§7.7.2), as the core reports it."""
+    return DeclarationError(
+        DeclarationErrorClass.VERSION_UNSUPPORTED,
+        Finding(
+            pointer="/declaration",
+            detail=_truncate(f"{detail}; accepted: {', '.join(accepted)}"),
+        ),
+        accepted,
+    )
 
 
 # ---- surface -----------------------------------------------------------------
@@ -360,6 +455,20 @@ class KnobSupport:
     @classmethod
     def from_wire(cls, obj: Mapping[str, Any]) -> KnobSupport:
         return cls(**{k: frozenset(v) for k, v in obj.items()})
+
+    def knob(self, name: str) -> frozenset[str]:
+        """The value set for one knob by name (``""`` for an unknown
+        or unconsulted name's absence of support)."""
+        value: frozenset[str] = getattr(self, name, frozenset())
+        return value
+
+    def subset_of(self, other: KnobSupport) -> bool:
+        """Whether every knob value this support names is also named
+        by ``other``, per knob (§7.7.4 step 8)."""
+        return all(
+            self.knob(knob) <= other.knob(knob)
+            for knob in ("on_approval", "on_disagreement", "on_transform_conflict")
+        )
 
 
 def _all_profiles_full() -> dict[CompositionProfile, KnobSupport]:
@@ -462,36 +571,132 @@ class HostSurface:
 
     def validate(self) -> None:
         """Check this surface against the closed vocabularies, the §3.2
-        floor and the omission pairs, in the core. A surface that fails
-        is a programming error of the host (``ValueError``), never a
+        floor and the omission pairs (§7.7.4, a direct port of the
+        core's ``HostSurface::validate``). A surface that fails is a
+        programming error of the host (``ValueError``), never a
         refusal of a document."""
-        # The probe names a version this surface accepts (a host still on
-        # 1.0 is a valid surface, §7.7.2); the SDK's current version when
-        # the surface names none it knows, so the core reports that.
-        probe_version = next(
-            (v for v in SUPPORTED_DECLARATION_VERSIONS if v in self.declaration_versions),
-            DECLARATION_VERSION,
+        findings: list[Finding] = []
+        for p in FLOOR_POINTS:
+            if p not in self.interception_points:
+                findings.append(
+                    Finding(
+                        pointer="/surface/interception_points",
+                        detail=f"host surface lacks the §3.2 floor point {p.value}",
+                    )
+                )
+
+        def has(p: InterceptionPoint) -> bool:
+            return p in self.interception_points
+
+        model_points = has(InterceptionPoint.PRE_MODEL_CALL) and has(
+            InterceptionPoint.POST_MODEL_CALL
         )
-        # The probe names the oldest specification version that defines
-        # its contract version (0.1 for 1.0, the draft for 1.1).
-        probe_spec = next(
-            wire
-            for wire, (_, accepted) in DECLARATION_VERSIONS_BY_SPEC.items()
-            if probe_version in accepted
-        )
-        probe = {
-            "declaration": probe_version,
-            "spec": probe_spec,
-            "configuration": {"posture": {"tool_seam_host_error": self.tool_seam_host_error}},
-            "bindings": [],
-        }
-        try:
-            _core.declaration_resolve(_compact(probe), _compact({"surface": self.to_wire()}))
-        except _core.AgentHooksCoreError as e:
-            detail = str(getattr(e, "detail", e))
-            if getattr(e, "code", "") != "marshal_error":
-                detail = f"a minimal document does not resolve against it ({e.code}): {detail}"
-            raise ValueError(f"host surface is invalid: {detail}") from None
+        tool_points = has(InterceptionPoint.PRE_TOOL_CALL) and has(InterceptionPoint.POST_TOOL_CALL)
+        if has(InterceptionPoint.PRE_MODEL_CALL) != has(InterceptionPoint.POST_MODEL_CALL):
+            findings.append(
+                Finding(
+                    pointer="/surface/interception_points",
+                    detail="host surface omits one model point; pre_model_call and "
+                    "post_model_call are omitted together or not at all (see spec §3.2)",
+                )
+            )
+        if has(InterceptionPoint.PRE_TOOL_CALL) != has(InterceptionPoint.POST_TOOL_CALL):
+            findings.append(
+                Finding(
+                    pointer="/surface/interception_points",
+                    detail="host surface omits one tool point; pre_tool_call and "
+                    "post_tool_call are omitted together or not at all (see spec §3.2)",
+                )
+            )
+        if ("model_calls" in self.capabilities) != model_points:
+            findings.append(
+                Finding(
+                    pointer="/surface/capabilities",
+                    detail="host surface lists model_calls iff it emits both model "
+                    "points (see spec §3.2)",
+                )
+            )
+        if ("tool_calls" in self.capabilities) != tool_points:
+            findings.append(
+                Finding(
+                    pointer="/surface/capabilities",
+                    detail="host surface lists tool_calls iff it emits both tool "
+                    "points (see spec §3.2)",
+                )
+            )
+        for c in sorted(self.capabilities):
+            if c not in CAPABILITIES:
+                findings.append(
+                    Finding(
+                        pointer="/surface/capabilities",
+                        detail=f"host surface names an unknown capability {_q(c)}",
+                    )
+                )
+        if "incremental_output" in self.capabilities:
+            if not self.streams_unbuffered:
+                findings.append(
+                    Finding(
+                        pointer="/surface/capabilities",
+                        detail="host surface names incremental_output but cannot "
+                        "declare buffered_output: false",
+                    )
+                )
+            if not model_points:
+                findings.append(
+                    Finding(
+                        pointer="/surface/capabilities",
+                        detail="host surface names incremental_output without both "
+                        "model points; it is mediated at post_model_call "
+                        "(see spec §7.7.4)",
+                    )
+                )
+            if self.exposure_bound is None:
+                findings.append(
+                    Finding(
+                        pointer="/surface/exposure_bound",
+                        detail="host surface names incremental_output without an "
+                        "exposure bound (see spec §12.1a)",
+                    )
+                )
+            elif not self.exposure_bound or len(self.exposure_bound) > MAX_DETAIL_LEN:
+                findings.append(
+                    Finding(
+                        pointer="/surface/exposure_bound",
+                        detail=f"host surface exposure bound must be 1 to {MAX_DETAIL_LEN} "
+                        "characters",
+                    )
+                )
+        for v in sorted(self.declaration_versions):
+            if v not in SUPPORTED_DECLARATION_VERSIONS:
+                findings.append(
+                    Finding(
+                        pointer="/surface/declaration_versions",
+                        detail=f"host surface accepts {_q(v)}, which this SDK does not support",
+                    )
+                )
+        for profile in CompositionProfile:
+            if profile not in self.profiles:
+                continue
+            knobs = self.profiles[profile]
+            for knob in _CONSULTED_KNOBS[profile]:
+                if not knobs.knob(knob):
+                    findings.append(
+                        Finding(
+                            pointer=_ptr("/surface/profiles", profile.value),
+                            detail=f"host surface supports no value for consulted knob {knob}",
+                        )
+                    )
+            if not knobs.subset_of(KnobSupport.full(profile)):
+                findings.append(
+                    Finding(
+                        pointer=_ptr("/surface/profiles", profile.value),
+                        detail="host surface names a knob the profile does not consult "
+                        "or a value outside the closed set",
+                    )
+                )
+        if findings:
+            parts = [f.detail if f.pointer == "" else f"{f.pointer}: {f.detail}" for f in findings]
+            raise ValueError("host surface is invalid: " + "; ".join(parts))
 
 
 # ---- registry ----------------------------------------------------------------
@@ -544,6 +749,1149 @@ def valid_kind(kind: str) -> bool:
         and len(segments) >= 2
         and all(_KIND_SEGMENT_RE.fullmatch(s) for s in segments)
     )
+
+
+# ---- resolution algorithm (§7.7.6 steps 2-10) ---------------------------------
+#
+# A pure-Python port of ``sdk/rust/core/src/declaration.rs``'s free
+# functions, reached from the wrapper SDK the same way the Rust FFI's
+# own ``declaration_resolve`` is: ``resolve_document`` runs steps 2 to
+# 10 in one call, exactly as ``_core.declaration_resolve`` used to.
+# ``check_principal_channel`` (the core's own ``HostRegistry``'s step 8
+# control-failure-notifier check) has no port here: the FFI boundary
+# every wrapper SDK uses has no notifier concept, so this SDK's
+# equivalent check already runs at step 11 (``InterceptionEmitter``).
+
+
+def _ascii_lower(c: str) -> bool:
+    return "a" <= c <= "z"
+
+
+def _ascii_digit(c: str) -> bool:
+    return "0" <= c <= "9"
+
+
+class _DuplicateKey(ValueError):
+    """Raised by :func:`_no_duplicate_keys` from inside ``json.loads``;
+    caught and translated to a ``malformed`` :class:`DeclarationError`."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(key)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` rejecting a repeated member at any nesting
+    level, matching the core's ``Checked`` deserializer."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKey(key)
+        out[key] = value
+    return out
+
+
+def _parse_document(text: str) -> Any:
+    """Step 2: parse ``text`` under §7.7.6's bounds: at most
+    :data:`MAX_DOCUMENT_BYTES`, no duplicate keys, nesting at most
+    :data:`MAX_DEPTH`, nothing after the value (``json.loads`` already
+    refuses trailing content on its own)."""
+    size = len(text.encode("utf-8"))
+    if size > MAX_DOCUMENT_BYTES:
+        raise _single(
+            DeclarationErrorClass.MALFORMED,
+            "",
+            f"document is {size} bytes; the bound is {MAX_DOCUMENT_BYTES}",
+        )
+    try:
+        value = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except _DuplicateKey as e:
+        raise _single(
+            DeclarationErrorClass.MALFORMED,
+            "",
+            f"not a valid JSON document: duplicate key {e.key!r}",
+        ) from None
+    except ValueError as e:
+        raise _single(
+            DeclarationErrorClass.MALFORMED, "", f"not a valid JSON document: {e}"
+        ) from None
+    try:
+        _check_value_shape(value)
+    except RecursionError:
+        raise _too_deep("") from None
+    return value
+
+
+# ---- steps 3 and 4: versions ---------------------------------------------------
+
+
+def _parse_declaration_version(s: str) -> tuple[int, int] | None:
+    """Parse ``agent-hooks-declaration/<major>.<minor>``."""
+    prefix = "agent-hooks-declaration/"
+    if not s.startswith(prefix):
+        return None
+    rest = s[len(prefix) :]
+    if "." not in rest:
+        return None
+    maj, _, minr = rest.partition(".")
+
+    def ok(p: str) -> bool:
+        return bool(p) and len(p) <= 9 and all(_ascii_digit(c) for c in p)
+
+    if not ok(maj) or not ok(minr):
+        return None
+    return (int(maj), int(minr))
+
+
+def _document_spec(doc: dict[str, Any]) -> str | None:
+    """The document's ``spec`` member, when it names a supported
+    version; ``None`` otherwise (step 4 then refuses it)."""
+    s = doc.get("spec")
+    return s if isinstance(s, str) and s in DECLARATION_VERSIONS_BY_SPEC else None
+
+
+def _accepted_declaration_versions_for(doc: dict[str, Any]) -> tuple[str, ...]:
+    spec = _document_spec(doc)
+    if spec is None:
+        return SUPPORTED_DECLARATION_VERSIONS
+    return DECLARATION_VERSIONS_BY_SPEC[spec][1]
+
+
+def _check_version(doc: dict[str, Any]) -> None:
+    accepted = _accepted_declaration_versions_for(doc)
+    if "declaration" not in doc:
+        raise _version_error("declaration is missing", accepted)
+    v = doc["declaration"]
+    if not isinstance(v, str):
+        raise _version_error("declaration is not a string", accepted)
+    if v in accepted:
+        return
+    defined_by = ""
+    for wire, (_, versions) in DECLARATION_VERSIONS_BY_SPEC.items():
+        if v in versions:
+            defined_by = f"; {wire} accepts it"
+            break
+    under = _document_spec(doc) or "the document's spec"
+    raise _version_error(f"declaration {v!r} is not accepted under {under}{defined_by}", accepted)
+
+
+def _check_spec(doc: dict[str, Any]) -> None:
+    supported = ", ".join(DECLARATION_VERSIONS_BY_SPEC)
+
+    def unsupported(detail: str) -> DeclarationError:
+        return _single(DeclarationErrorClass.SPEC_UNSUPPORTED, "/spec", detail)
+
+    if "spec" not in doc:
+        raise unsupported(
+            "spec is missing; a document names the specification version it is "
+            f"written for ({supported})"
+        )
+    spec = doc["spec"]
+    if not isinstance(spec, str):
+        raise unsupported("spec is not a string")
+    if spec not in DECLARATION_VERSIONS_BY_SPEC:
+        raise unsupported(f"spec {spec!r} is not a version this loader supports ({supported})")
+
+
+# ---- step 5: closed levels ------------------------------------------------------
+
+
+def _unknown_in(
+    obj: dict[str, Any], allowed: Sequence[str], pointer: str, out: list[Finding]
+) -> None:
+    for k in sorted(obj):
+        if k not in allowed:
+            out.append(Finding(pointer=_ptr(pointer, k), detail=f"unknown member {_q(k)}"))
+
+
+def _object_at(parent: dict[str, Any] | None, key: str) -> dict[str, Any] | None:
+    if parent is None:
+        return None
+    v = parent.get(key)
+    return v if isinstance(v, dict) else None
+
+
+def _introduced_later(doc: dict[str, Any], since: tuple[int, int]) -> str | None:
+    v = doc.get("declaration")
+    if not isinstance(v, str):
+        return None
+    parsed = _parse_declaration_version(v)
+    if parsed is None or parsed >= since:
+        return None
+    return v
+
+
+def _check_unknown_fields(doc: dict[str, Any]) -> None:
+    f: list[Finding] = []
+    _unknown_in(doc, _ROOT_KEYS, "", f)
+    host = _object_at(doc, "host")
+    if host is not None:
+        _unknown_in(host, _HOST_KEYS, "/host", f)
+    cfg = _object_at(doc, "configuration")
+    if cfg is not None:
+        _unknown_in(cfg, _CONFIGURATION_KEYS, "/configuration", f)
+        c = _object_at(cfg, "composition")
+        if c is not None:
+            _unknown_in(c, _COMPOSITION_KEYS, "/configuration/composition", f)
+        a = _object_at(cfg, "approval")
+        if a is not None:
+            _unknown_in(a, _APPROVAL_KEYS, "/configuration/approval", f)
+        p = _object_at(cfg, "posture")
+        if p is not None:
+            _unknown_in(p, _POSTURE_KEYS, "/configuration/posture", f)
+        fl = _object_at(cfg, "failure")
+        if fl is not None:
+            _unknown_in(fl, _FAILURE_KEYS, "/configuration/failure", f)
+        if "failure" in cfg:
+            v = _introduced_later(doc, _ON_ERROR_SINCE)
+            if v is not None:
+                f.append(
+                    Finding(
+                        pointer="/configuration/failure",
+                        detail=f'unknown member "failure" in {v}; it was introduced in '
+                        "agent-hooks-declaration/1.1",
+                    )
+                )
+        t = _object_at(cfg, "timeouts")
+        if t is not None:
+            _unknown_in(t, _TIMEOUT_KEYS, "/configuration/timeouts", f)
+        r = _object_at(cfg, "records")
+        if r is not None:
+            _unknown_in(r, _RECORD_KEYS, "/configuration/records", f)
+    surface = _object_at(doc, "surface")
+    if surface is not None:
+        _unknown_in(surface, _SURFACE_KEYS, "/surface", f)
+        profiles = _object_at(surface, "profiles")
+        if profiles is not None:
+            for name in sorted(profiles):
+                p = _ptr("/surface/profiles", name)
+                profile = _profile_from_wire(name)
+                if profile is None:
+                    f.append(Finding(pointer=p, detail=f"unknown profile {_q(name)}"))
+                    continue
+                knobs = profiles[name]
+                if isinstance(knobs, dict):
+                    _unknown_in(knobs, _CONSULTED_KNOBS[profile], p, f)
+    bindings = doc.get("bindings")
+    if isinstance(bindings, list):
+        for i, b in enumerate(bindings):
+            if isinstance(b, dict):
+                bp = f"/bindings/{i}"
+                _unknown_in(b, _BINDING_KEYS, bp, f)
+                if "on_error" in b:
+                    v = _introduced_later(doc, _ON_ERROR_SINCE)
+                    if v is not None:
+                        f.append(
+                            Finding(
+                                pointer=f"{bp}/on_error",
+                                detail=f'unknown member "on_error" in {v}; it was introduced '
+                                "in agent-hooks-declaration/1.1",
+                            )
+                        )
+    if f:
+        raise _many(DeclarationErrorClass.UNKNOWN_FIELD, f)
+
+
+def _profile_from_wire(name: str) -> CompositionProfile | None:
+    try:
+        return CompositionProfile(name)
+    except ValueError:
+        return None
+
+
+# ---- step 6: types, enums, patterns, ranges, integer domain --------------------
+
+
+def _scan_integer_domain(value: Any, pointer: str = "") -> list[str]:
+    """The pointer of every integer-valued number in ``value`` whose
+    magnitude exceeds 2^53 - 1, in document order. A Python ``dict``
+    parsed by ``json.loads`` already distinguishes an integer-syntax
+    token from a float-syntax one by type, so no raw-text rescan
+    (``scan_integer_tokens`` in the core) is needed: a float literal
+    parses to ``float``, never ``int``, regardless of magnitude."""
+    out: list[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            out.extend(_scan_integer_domain(v, _ptr(pointer, k)))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            out.extend(_scan_integer_domain(v, f"{pointer}/{i}"))
+    elif (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and abs(value) > canonical.MAX_SAFE_INTEGER
+    ):
+        out.append(pointer)
+    return out
+
+
+class _Fields:
+    """Step 6's type/enum/pattern/range checker; a direct port of the
+    core's ``Fields``. Every method takes the containing object and a
+    member key rather than an already-fetched value, so an absent key
+    and an explicit ``null`` are told apart the way the core's
+    ``Option<&Value>`` does."""
+
+    __slots__ = ("out",)
+
+    def __init__(self) -> None:
+        self.out: list[Finding] = []
+
+    def bad(self, pointer: str, detail: str) -> None:
+        self.out.append(Finding(pointer=pointer, detail=_truncate(detail)))
+
+    def string(self, obj: dict[str, Any], key: str, pointer: str) -> str | None:
+        if key not in obj:
+            return None
+        v = obj[key]
+        if isinstance(v, str):
+            return v
+        self.bad(pointer, "must be a string")
+        return None
+
+    def object(self, obj: dict[str, Any], key: str, pointer: str) -> dict[str, Any] | None:
+        if key not in obj:
+            return None
+        v = obj[key]
+        if isinstance(v, dict):
+            return v
+        self.bad(pointer, "must be an object")
+        return None
+
+    def array(self, obj: dict[str, Any], key: str, pointer: str) -> list[Any] | None:
+        if key not in obj:
+            return None
+        v = obj[key]
+        if isinstance(v, list):
+            return v
+        self.bad(pointer, "must be an array")
+        return None
+
+    def enum_str(self, obj: dict[str, Any], key: str, pointer: str, allowed: Sequence[str]) -> None:
+        s = self.string(obj, key, pointer)
+        if s is not None and s not in allowed:
+            self.bad(pointer, f"{s!r} is not one of {list(allowed)!r}")
+
+    def int_or_null(self, obj: dict[str, Any], key: str, pointer: str, lo: int, hi: int) -> None:
+        if key not in obj:
+            return
+        v = obj[key]
+        if v is None:
+            return
+        if isinstance(v, bool) or not isinstance(v, int) or not (lo <= v <= hi):
+            self.bad(pointer, f"must be an integer from {lo} to {hi}, or null")
+
+    def string_set(
+        self,
+        obj: dict[str, Any],
+        key: str,
+        pointer: str,
+        allowed: Sequence[str],
+        minimum: int,
+    ) -> set[str] | None:
+        arr = self.array(obj, key, pointer)
+        if arr is None:
+            return None
+        seen: set[str] = set()
+        ok = True
+        for i, item in enumerate(arr):
+            p = f"{pointer}/{i}"
+            if not isinstance(item, str):
+                self.bad(p, "must be a string")
+                ok = False
+            elif allowed and item not in allowed:
+                self.bad(p, f"{item!r} is not one of {list(allowed)!r}")
+                ok = False
+            elif item in seen:
+                self.bad(p, f"{item!r} is listed twice; the member is a set")
+                ok = False
+            else:
+                seen.add(item)
+        if len(arr) < minimum:
+            self.bad(pointer, f"must list at least {minimum} item(s)")
+            ok = False
+        return seen if ok else None
+
+
+def _check_fields(doc: dict[str, Any]) -> None:
+    f = _Fields()
+    f.string(doc, "$schema", "/$schema")
+    id_ = f.string(doc, "id", "/id")
+    if id_ is not None:
+        ok = (
+            len(id_) <= MAX_ID_LEN
+            and len(id_) > 0
+            and (_ascii_lower(id_[0]) or _ascii_digit(id_[0]))
+            and all(_ascii_lower(c) or _ascii_digit(c) or c in ".-_" for c in id_[1:])
+        )
+        if not ok:
+            f.bad("/id", "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+    host = f.object(doc, "host", "/host")
+    if host is not None:
+        name = f.string(host, "name", "/host/name")
+        if name is None and "name" not in host:
+            f.bad("/host/name", "required when host is present")
+        elif name is not None:
+            ok = (
+                bool(name)
+                and len(name) <= 64
+                and all(_ascii_lower(c) or _ascii_digit(c) or c in "_-" for c in name)
+            )
+            if not ok:
+                f.bad("/host/name", "must match ^[a-z0-9_-]{1,64}$")
+        version = f.string(host, "version", "/host/version")
+        if version is not None and (not version or len(version) > 64):
+            f.bad("/host/version", "must be 1 to 64 characters")
+    cfg = f.object(doc, "configuration", "/configuration")
+    if cfg is not None:
+        f.enum_str(cfg, "mode", "/configuration/mode", ("enforce", "evaluate_only"))
+        c = f.object(cfg, "composition", "/configuration/composition")
+        if c is not None:
+            f.enum_str(
+                c,
+                "profile",
+                "/configuration/composition/profile",
+                tuple(p.value for p in CompositionProfile),
+            )
+            for knob in ("on_approval", "on_disagreement", "on_transform_conflict"):
+                f.enum_str(c, knob, _ptr("/configuration/composition", knob), _KNOB_VALUES[knob])
+        if "identity_provider" in cfg:
+            v = cfg["identity_provider"]
+            if v is None:
+                pass
+            elif isinstance(v, str):
+                if v != JCS_SHA256 and (
+                    len(v) > MAX_ID_LEN or not _PROVIDER_RE.fullmatch(v) or v.startswith("jcs")
+                ):
+                    f.bad(
+                        "/configuration/identity_provider",
+                        "custom provider names must match ^[a-z][a-z0-9_-]{0,63}$ and not "
+                        "begin with jcs (see spec §10.1)",
+                    )
+            else:
+                f.bad("/configuration/identity_provider", "must be a string or null")
+        a = f.object(cfg, "approval", "/configuration/approval")
+        if a is not None:
+            for key in _APPROVAL_KEYS:
+                p = _ptr("/configuration/approval", key)
+                if key not in a:
+                    continue
+                v = a[key]
+                if v is None:
+                    continue
+                if isinstance(v, str):
+                    if not valid_reference(v):
+                        f.bad(p, "must match ^[a-z][a-z0-9_-]{0,63}$")
+                else:
+                    f.bad(p, "must be a string or null")
+        posture = f.object(cfg, "posture", "/configuration/posture")
+        if posture is not None:
+            f.enum_str(
+                posture,
+                "tool_seam_host_error",
+                "/configuration/posture/tool_seam_host_error",
+                ("continue", "terminate"),
+            )
+        fl = f.object(cfg, "failure", "/configuration/failure")
+        if fl is not None:
+            f.enum_str(fl, "on_error", "/configuration/failure/on_error", _ON_ERROR_VALUES)
+        t = f.object(cfg, "timeouts", "/configuration/timeouts")
+        if t is not None:
+            for key in _TIMEOUT_KEYS:
+                f.int_or_null(t, key, _ptr("/configuration/timeouts", key), 1, MAX_TIMEOUT_MS)
+        r = f.object(cfg, "records", "/configuration/records")
+        if r is not None:
+            f.int_or_null(
+                r, "max_buffered", "/configuration/records/max_buffered", 1, MAX_BUFFERED_RECORDS
+            )
+    surface = f.object(doc, "surface", "/surface")
+    if surface is not None:
+        point_names = tuple(p.value for p in _LIFECYCLE)
+        points = f.string_set(
+            surface, "interception_points", "/surface/interception_points", point_names, 4
+        )
+        if points is not None and len(points) > 8:
+            f.bad("/surface/interception_points", "must list at most 8 points")
+        f.string_set(surface, "capabilities", "/surface/capabilities", CAPABILITIES, 0)
+        profiles = f.object(surface, "profiles", "/surface/profiles")
+        if profiles is not None:
+            # Step 5 already refused any name that is not a recognized
+            # profile, so every key here is one by the time step 6 runs.
+            for name in sorted(profiles):
+                p = _ptr("/surface/profiles", name)
+                profile = _profile_from_wire(name)
+                obj = f.object(profiles, name, p)
+                if profile is not None and obj is not None:
+                    for knob in _CONSULTED_KNOBS[profile]:
+                        if knob in obj:
+                            f.string_set(obj, knob, _ptr(p, knob), _KNOB_VALUES[knob], 1)
+        if "buffered_output" not in surface:
+            buffered = True
+        elif isinstance(surface["buffered_output"], bool):
+            buffered = surface["buffered_output"]
+        else:
+            f.bad("/surface/buffered_output", "must be a boolean")
+            buffered = True
+        has_bound = "exposure_bound" in surface
+        bound = f.string(surface, "exposure_bound", "/surface/exposure_bound")
+        if bound is not None and (not bound or len(bound) > MAX_DETAIL_LEN):
+            f.bad("/surface/exposure_bound", f"must be 1 to {MAX_DETAIL_LEN} characters")
+        if has_bound and buffered:
+            f.bad("/surface/exposure_bound", "permitted only when buffered_output is false")
+        if not has_bound and not buffered:
+            f.bad(
+                "/surface/exposure_bound",
+                "required when buffered_output is false (see spec §12.1a)",
+            )
+        arr = f.array(surface, "declaration_versions", "/surface/declaration_versions")
+        if arr is not None:
+            seen: set[str] = set()
+            for i, v in enumerate(arr):
+                p = f"/surface/declaration_versions/{i}"
+                if isinstance(v, str) and _parse_declaration_version(v) is not None:
+                    if v in seen:
+                        f.bad(p, f"{v!r} is listed twice; the member is a set")
+                    else:
+                        seen.add(v)
+                elif isinstance(v, str):
+                    f.bad(p, "must match ^agent-hooks-declaration/[0-9]+\\.[0-9]+$")
+                else:
+                    f.bad(p, "must be a string")
+            if not arr:
+                f.bad("/surface/declaration_versions", "must list at least one version")
+    point_names_all = tuple(p.value for p in _LIFECYCLE)
+    if "bindings" not in doc:
+        f.bad("/bindings", "required")
+    else:
+        bindings = doc["bindings"]
+        if isinstance(bindings, list):
+            if len(bindings) > MAX_BINDINGS:
+                f.bad("/bindings", f"must list at most {MAX_BINDINGS} bindings")
+            for i, b in enumerate(bindings):
+                bp = f"/bindings/{i}"
+                if not isinstance(b, dict):
+                    f.bad(bp, "must be an object")
+                    continue
+                id_b = f.string(b, "id", _ptr(bp, "id"))
+                if id_b is None and "id" not in b:
+                    f.bad(_ptr(bp, "id"), "required")
+                elif id_b is not None and not valid_reference(id_b):
+                    f.bad(_ptr(bp, "id"), "must match ^[a-z][a-z0-9_-]{0,63}$")
+                kind = f.string(b, "kind", _ptr(bp, "kind"))
+                if kind is None and "kind" not in b:
+                    f.bad(_ptr(bp, "kind"), "required")
+                elif kind is not None and not valid_kind(kind):
+                    f.bad(
+                        _ptr(bp, "kind"),
+                        "must match ^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$ with at most "
+                        f"{MAX_KIND_LEN} characters",
+                    )
+                f.string_set(b, "at", _ptr(bp, "at"), point_names_all, 1)
+                f.int_or_null(b, "timeout_ms", _ptr(bp, "timeout_ms"), 1, MAX_TIMEOUT_MS)
+                f.enum_str(b, "on_error", _ptr(bp, "on_error"), _ON_ERROR_VALUES)
+        else:
+            f.bad("/bindings", "must be an array")
+    ext = f.object(doc, "extensions", "/extensions")
+    if ext is not None:
+        for k in sorted(ext):
+            ok = (
+                bool(k)
+                and _ascii_lower(k[0])
+                and all(_ascii_lower(c) or _ascii_digit(c) or c == "_" for c in k[1:])
+            )
+            if not ok:
+                f.bad(
+                    _ptr("/extensions", k),
+                    "extension keys must match ^[a-z][a-z0-9_]*$ (see spec §4.6)",
+                )
+    # The whole document, config values included: an integer token
+    # outside ±(2^53 - 1) has no RFC 8785 form, so the resolved
+    # declaration could not canonicalise (§7.7.7). A member the range
+    # checks above already reported keeps its one finding.
+    reported = {x.pointer for x in f.out}
+    for pointer in _scan_integer_domain(doc):
+        if pointer not in reported:
+            f.bad(pointer, _INTEGER_DOMAIN_DETAIL)
+    if f.out:
+        raise _many(DeclarationErrorClass.INVALID_FIELD, f.out)
+
+
+# ---- resolution and step 7 ------------------------------------------------------
+
+
+def _get_str(m: dict[str, Any] | None, k: str) -> str | None:
+    if m is None:
+        return None
+    v = m.get(k)
+    return v if isinstance(v, str) else None
+
+
+def _get_int_or_null(m: dict[str, Any] | None, k: str) -> tuple[bool, int | None]:
+    """``(False, None)`` when absent; ``(True, value)`` when present
+    (``value`` is ``None`` for an explicit ``null``). By the time this
+    runs, step 6 has already confirmed the value is an in-range
+    integer or ``null``."""
+    if m is None or k not in m:
+        return False, None
+    return True, m[k]
+
+
+def _str_set(m: dict[str, Any] | None, k: str) -> frozenset[str] | None:
+    if m is None:
+        return None
+    v = m.get(k)
+    if not isinstance(v, list):
+        return None
+    return frozenset(s for s in v if isinstance(s, str))
+
+
+def _point_set(m: dict[str, Any] | None, k: str) -> frozenset[InterceptionPoint] | None:
+    if m is None:
+        return None
+    v = m.get(k)
+    if not isinstance(v, list):
+        return None
+    out: set[InterceptionPoint] = set()
+    for s in v:
+        if isinstance(s, str):
+            with contextlib.suppress(ValueError):
+                out.add(InterceptionPoint(s))
+    return frozenset(out)
+
+
+def _stated_composition(doc: dict[str, Any]) -> CompositionConfig:
+    """The document's composition as stated (knobs not yet resolved)."""
+    cfg = _object_at(doc, "configuration")
+    c = _object_at(cfg, "composition")
+    profile_name = _get_str(c, "profile")
+    profile = _profile_from_wire(profile_name) if profile_name is not None else None
+    profile = profile or CompositionProfile.SEQUENTIAL_FIRST_DENY
+    on_approval = {"stop": OnApproval.STOP, "resume": OnApproval.RESUME}.get(
+        _get_str(c, "on_approval") or ""
+    )
+    on_disagreement = {"deny": SynthesisPolicy.DENY, "approval": SynthesisPolicy.APPROVAL}.get(
+        _get_str(c, "on_disagreement") or ""
+    )
+    on_transform_conflict = {
+        "deny": SynthesisPolicy.DENY,
+        "approval": SynthesisPolicy.APPROVAL,
+    }.get(_get_str(c, "on_transform_conflict") or "")
+    return CompositionConfig(
+        profile=profile,
+        on_approval=on_approval,
+        on_disagreement=on_disagreement,
+        on_transform_conflict=on_transform_conflict,
+    )
+
+
+def _stated_profiles(p: dict[str, Any]) -> dict[CompositionProfile, KnobSupport]:
+    out: dict[CompositionProfile, KnobSupport] = {}
+    for name, knobs in p.items():
+        profile = _profile_from_wire(name)
+        if profile is None:
+            continue
+        support = KnobSupport.defaults_only(profile)
+        if isinstance(knobs, dict):
+            updates: dict[str, frozenset[str]] = {}
+            for knob in _CONSULTED_KNOBS[profile]:
+                s = _str_set(knobs, knob)
+                if s is not None:
+                    updates[knob] = s
+            if updates:
+                support = replace(support, **updates)
+        out[profile] = support
+    return out
+
+
+def _resolve_surface(doc: dict[str, Any], code: HostSurface | None) -> dict[str, Any] | None:
+    """Fill the surface from the document and, for absent members, from
+    the code surface (``code=None`` fills nothing, keeping stated
+    members only, so step 7 "as stated" can call this too)."""
+    stated = _object_at(doc, "surface")
+    if code is None:
+        return None
+    if stated is None:
+        # §7.7.4: the host's own surface verbatim, including its
+        # streaming posture.
+        incremental = "incremental_output" in code.capabilities
+        return {
+            "interception_points": frozenset(code.interception_points),
+            "capabilities": frozenset(code.capabilities),
+            "profiles": dict(code.profiles),
+            "buffered_output": not incremental,
+            "exposure_bound": code.exposure_bound if incremental else None,
+            "declaration_versions": frozenset(code.declaration_versions),
+        }
+    profiles_obj = _object_at(stated, "profiles")
+    profiles = _stated_profiles(profiles_obj) if profiles_obj is not None else dict(code.profiles)
+    points = _point_set(stated, "interception_points")
+    caps = _str_set(stated, "capabilities")
+    versions = _str_set(stated, "declaration_versions")
+    bo = stated.get("buffered_output")
+    return {
+        "interception_points": points
+        if points is not None
+        else frozenset(code.interception_points),
+        "capabilities": caps if caps is not None else frozenset(code.capabilities),
+        "profiles": profiles,
+        "buffered_output": bo if isinstance(bo, bool) else True,
+        "exposure_bound": _get_str(stated, "exposure_bound"),
+        "declaration_versions": versions
+        if versions is not None
+        else frozenset(code.declaration_versions),
+    }
+
+
+def _check_consistency(doc: dict[str, Any], code: HostSurface | None) -> None:
+    """Step 7. With ``code`` absent, only members the document states
+    are checked; with ``code`` present, the filled surface is checked
+    too."""
+    f: list[Finding] = []
+    stated_surface = _object_at(doc, "surface")
+
+    def filled_note(pointer: str) -> str:
+        if not pointer.startswith("/surface/"):
+            return ""
+        member = pointer[len("/surface/") :].split("/", 1)[0]
+        if stated_surface is not None and member in stated_surface:
+            return ""
+        if member in ("buffered_output", "exposure_bound") and stated_surface is not None:
+            return f" (the document does not state /surface/{member}; the default applies)"
+        return (
+            f" (the document does not state /surface/{member}; it was filled from the host surface)"
+        )
+
+    def bad(pointer: str, detail: str) -> None:
+        f.append(Finding(pointer=pointer, detail=_truncate(detail + filled_note(pointer))))
+
+    surface = _resolve_surface(doc, code)
+
+    def stated_field(fn: Callable[[dict[str, Any]], Any]) -> Any:
+        return fn(stated_surface) if stated_surface is not None else None
+
+    points = (
+        surface["interception_points"]
+        if surface is not None
+        else stated_field(lambda s: _point_set(s, "interception_points"))
+    )
+    caps = (
+        surface["capabilities"]
+        if surface is not None
+        else stated_field(lambda s: _str_set(s, "capabilities"))
+    )
+    profiles: dict[CompositionProfile, KnobSupport] | None = None
+    if stated_surface is not None:
+        profiles_obj = _object_at(stated_surface, "profiles")
+        if profiles_obj is not None:
+            profiles = _stated_profiles(profiles_obj)
+    versions = (
+        surface["declaration_versions"]
+        if surface is not None
+        else stated_field(lambda s: _str_set(s, "declaration_versions"))
+    )
+    if surface is not None:
+        buffered = surface["buffered_output"]
+    else:
+        bo = stated_field(lambda s: s.get("buffered_output"))
+        buffered = bo if isinstance(bo, bool) else True
+
+    if points is not None:
+        for p in FLOOR_POINTS:
+            if p not in points:
+                bad(
+                    "/surface/interception_points",
+                    f"the §3.2 floor requires {p.value}; omit only the model or tool points",
+                )
+
+        def has(p: InterceptionPoint) -> bool:
+            return p in points  # type: ignore[operator]
+
+        if has(InterceptionPoint.PRE_MODEL_CALL) != has(InterceptionPoint.POST_MODEL_CALL):
+            bad(
+                "/surface/interception_points",
+                "pre_model_call and post_model_call are omitted together or not at all "
+                "(see spec §3.2)",
+            )
+        if has(InterceptionPoint.PRE_TOOL_CALL) != has(InterceptionPoint.POST_TOOL_CALL):
+            bad(
+                "/surface/interception_points",
+                "pre_tool_call and post_tool_call are omitted together or not at all "
+                "(see spec §3.2)",
+            )
+        if caps is not None:
+            model_points = has(InterceptionPoint.PRE_MODEL_CALL) and has(
+                InterceptionPoint.POST_MODEL_CALL
+            )
+            tool_points = has(InterceptionPoint.PRE_TOOL_CALL) and has(
+                InterceptionPoint.POST_TOOL_CALL
+            )
+            if ("model_calls" in caps) != model_points:
+                bad(
+                    "/surface/capabilities",
+                    "model_calls is listed iff both model points are listed (see spec §3.2)",
+                )
+            if ("tool_calls" in caps) != tool_points:
+                bad(
+                    "/surface/capabilities",
+                    "tool_calls is listed iff both tool points are listed (see spec §3.2)",
+                )
+    if caps is not None:
+        if "incremental_output" in caps and buffered:
+            bad(
+                "/surface/capabilities",
+                "incremental_output requires buffered_output: false (see spec §12.1)",
+            )
+        states_model_calls_rule = _document_spec(doc) == SPEC_VERSION_DRAFT
+        if states_model_calls_rule and "incremental_output" in caps and "model_calls" not in caps:
+            pair_reported = points is not None and (
+                InterceptionPoint.PRE_MODEL_CALL in points
+                and InterceptionPoint.POST_MODEL_CALL in points
+            )
+            if not pair_reported:
+                bad(
+                    "/surface/capabilities",
+                    "incremental_output requires model_calls: it is mediated at "
+                    "post_model_call (see spec §7.7.4)",
+                )
+
+    stated = _stated_composition(doc)
+    consulted = _CONSULTED_KNOBS[stated.profile]
+
+    def knob_present(k: str) -> bool:
+        cfg = _object_at(doc, "configuration")
+        c = _object_at(cfg, "composition")
+        return c is not None and k in c
+
+    for knob in ("on_approval", "on_disagreement", "on_transform_conflict"):
+        if knob_present(knob) and knob not in consulted:
+            bad(
+                _ptr("/configuration/composition", knob),
+                f"{stated.profile.value} does not consult {knob}; the member is refused, "
+                "not cleared",
+            )
+    resolved_comp = stated.with_knob_defaults()
+    if profiles is not None:
+        support = profiles.get(resolved_comp.profile)
+        if support is None:
+            bad(
+                "/configuration/composition/profile",
+                f"{resolved_comp.profile.value} is not in surface.profiles",
+            )
+        else:
+            values: list[tuple[str, str | None]] = [
+                (
+                    "on_approval",
+                    resolved_comp.on_approval.value if resolved_comp.on_approval else None,
+                ),
+                (
+                    "on_disagreement",
+                    resolved_comp.on_disagreement.value if resolved_comp.on_disagreement else None,
+                ),
+                (
+                    "on_transform_conflict",
+                    resolved_comp.on_transform_conflict.value
+                    if resolved_comp.on_transform_conflict
+                    else None,
+                ),
+            ]
+            for knob, value in values:
+                if value is not None and value not in support.knob(knob):
+                    bad(
+                        _ptr("/configuration/composition", knob),
+                        f"{value!r} is not in surface.profiles for {resolved_comp.profile.value}",
+                    )
+
+    own = doc.get("declaration")
+    if versions is not None and isinstance(own, str) and own not in versions:
+        bad("/surface/declaration_versions", f"must include the document's own declaration {own!r}")
+
+    ids: set[str] = set()
+    bindings_list = doc.get("bindings")
+    if isinstance(bindings_list, list):
+        for i, b in enumerate(bindings_list):
+            if not isinstance(b, dict):
+                continue
+            bid = b.get("id")
+            if isinstance(bid, str):
+                if bid in ids:
+                    bad(f"/bindings/{i}/id", f"binding id {bid!r} is used twice")
+                else:
+                    ids.add(bid)
+            at = _point_set(b, "at")
+            if at is not None and points is not None:
+                for p in _LIFECYCLE:
+                    if p in at and p not in points:
+                        bad(f"/bindings/{i}/at", f"{p.value} is not in surface.interception_points")
+
+    if f:
+        raise _many(DeclarationErrorClass.INCONSISTENT, f)
+
+
+def _check_surface(resolved: dict[str, Any], code: HostSurface) -> None:
+    """Step 8: the resolved surface and configuration against the code."""
+    f: list[Finding] = []
+
+    def bad(pointer: str, detail: str) -> None:
+        f.append(Finding(pointer=pointer, detail=_truncate(detail)))
+
+    s = resolved["surface"]
+    s_points = frozenset(InterceptionPoint(p) for p in s["interception_points"])
+    for p in _LIFECYCLE:
+        if p in s_points and p not in code.interception_points:
+            bad("/surface/interception_points", f"the host does not emit {p.value}")
+    s_caps = set(s["capabilities"])
+    for c in sorted(s_caps - set(code.capabilities)):
+        bad("/surface/capabilities", f"the host does not have capability {c!r}")
+    for profile in CompositionProfile:
+        if profile.value not in s["profiles"]:
+            continue
+        support = KnobSupport.from_wire(s["profiles"][profile.value])
+        code_support = code.profiles.get(profile)
+        if code_support is None:
+            bad(_ptr("/surface/profiles", profile.value), "the host does not support this profile")
+        elif not support.subset_of(code_support):
+            bad(
+                _ptr("/surface/profiles", profile.value),
+                "the host does not support every listed knob value",
+            )
+    s_versions = set(s["declaration_versions"])
+    for v in sorted(s_versions - set(code.declaration_versions)):
+        bad("/surface/declaration_versions", f"the host does not accept {v!r}")
+    composition = resolved["configuration"]["composition"]
+    comp_profile = CompositionProfile(composition["profile"])
+    code_support = code.profiles.get(comp_profile)
+    if code_support is None:
+        bad(
+            "/configuration/composition/profile",
+            f"the host does not support profile {comp_profile.value}",
+        )
+    else:
+        for knob in ("on_approval", "on_disagreement", "on_transform_conflict"):
+            value = composition.get(knob)
+            if value is not None and value not in code_support.knob(knob):
+                bad(
+                    _ptr("/configuration/composition", knob),
+                    f"the host does not support {knob} value {value!r} under {comp_profile.value}",
+                )
+    if not s["buffered_output"] and not code.streams_unbuffered:
+        bad(
+            "/surface/buffered_output",
+            "the host buffers caller-bound output and cannot declare false",
+        )
+    posture = resolved["configuration"]["posture"]["tool_seam_host_error"]
+    if posture != code.tool_seam_host_error:
+        bad(
+            "/configuration/posture/tool_seam_host_error",
+            f"the host implements {code.tool_seam_host_error}, not {posture}",
+        )
+    # The core's unbounded-timeout branch has no port here:
+    # INTERCEPTOR_TIMEOUT_SUPPORT is always "bounded" for this SDK
+    # (asyncio.wait_for always bounds execution), so it can never fire.
+    if f:
+        raise _many(DeclarationErrorClass.SURFACE_UNSUPPORTED, f)
+
+
+def _check_names(resolved: dict[str, Any], names: Mapping[str, Sequence[str]]) -> None:
+    """Steps 9 and 10: named references, then binding kinds."""
+    f: list[Finding] = []
+    provider = resolved["configuration"]["identity_provider"]
+    if (
+        provider is not None
+        and provider != JCS_SHA256
+        and provider not in names["identity_providers"]
+    ):
+        f.append(
+            Finding(
+                pointer="/configuration/identity_provider",
+                detail=f"no identity provider named {provider!r} is registered",
+            )
+        )
+    resolver = resolved["configuration"]["approval"]["resolver"]
+    if resolver is not None and resolver not in names["approval_resolvers"]:
+        f.append(
+            Finding(
+                pointer="/configuration/approval/resolver",
+                detail=f"no approval resolver named {resolver!r} is registered",
+            )
+        )
+    redactor = resolved["configuration"]["approval"]["redactor"]
+    if redactor is not None and redactor not in names["approval_redactors"]:
+        f.append(
+            Finding(
+                pointer="/configuration/approval/redactor",
+                detail=f"no approval redactor named {redactor!r} is registered",
+            )
+        )
+    if f:
+        raise _many(DeclarationErrorClass.REFERENCE_UNRESOLVED, f)
+    for i, b in enumerate(resolved["bindings"]):
+        if b["kind"] not in names["kinds"]:
+            f.append(
+                Finding(
+                    pointer=f"/bindings/{i}/kind",
+                    detail=f"no resolver is registered for kind {b['kind']!r} "
+                    f"(binding {b['id']!r})",
+                )
+            )
+    if f:
+        raise _many(DeclarationErrorClass.KIND_UNKNOWN, f)
+
+
+def _fill(doc: dict[str, Any], code: HostSurface) -> dict[str, Any]:
+    """Build the resolved wire dict: every default filled, composition
+    knobs resolved, ``$schema`` dropped, sets sorted (§7.7.3)."""
+    cfg = _object_at(doc, "configuration")
+
+    def sub(k: str) -> dict[str, Any] | None:
+        return _object_at(cfg, k)
+
+    mode = (
+        EnforcementMode.EVALUATE_ONLY
+        if _get_str(cfg, "mode") == "evaluate_only"
+        else EnforcementMode.ENFORCE
+    )
+    if cfg is not None and "identity_provider" in cfg:
+        v = cfg["identity_provider"]
+        identity_provider = v if isinstance(v, str) else None
+    else:
+        identity_provider = JCS_SHA256
+    approval = sub("approval")
+    timeouts = sub("timeouts")
+    present, interceptor_ms = _get_int_or_null(timeouts, "interceptor_ms")
+    if not present:
+        interceptor_ms = 5000
+    present, approval_resolver_ms = _get_int_or_null(timeouts, "approval_resolver_ms")
+    if not present:
+        approval_resolver_ms = interceptor_ms
+    failure = sub("failure")
+    on_error_default_str = _get_str(failure, "on_error")
+    on_error_default = (
+        OnError(on_error_default_str)
+        if on_error_default_str in {m.value for m in OnError}
+        else OnError.DENY
+    )
+    surface = _resolve_surface(doc, code)
+    assert surface is not None
+    records = sub("records")
+    present, max_buffered = _get_int_or_null(records, "max_buffered")
+    if not present:
+        max_buffered = None
+
+    bindings: list[dict[str, Any]] = []
+    for b in doc.get("bindings") or []:
+        if not isinstance(b, dict):
+            continue
+        at = _point_set(b, "at")
+        at_final = at if at is not None else surface["interception_points"]
+        present_t, timeout_ms = _get_int_or_null(b, "timeout_ms")
+        if not present_t:
+            timeout_ms = interceptor_ms
+        on_error_str = _get_str(b, "on_error")
+        on_error = (
+            OnError(on_error_str)
+            if on_error_str in {m.value for m in OnError}
+            else on_error_default
+        )
+        bindings.append(
+            {
+                "id": _get_str(b, "id") or "",
+                "kind": _get_str(b, "kind") or "",
+                "config": b.get("config", {}),
+                "at": _points_sorted(at_final),
+                "timeout_ms": timeout_ms,
+                "on_error": on_error.value,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "declaration": _get_str(doc, "declaration") or "",
+        "spec": _get_str(doc, "spec") or "",
+    }
+    id_ = doc.get("id")
+    if isinstance(id_, str):
+        out["id"] = id_
+    host = _object_at(doc, "host")
+    if host is not None:
+        h: dict[str, Any] = {"name": _get_str(host, "name") or ""}
+        v = _get_str(host, "version")
+        if v is not None:
+            h["version"] = v
+        out["host"] = h
+    out["configuration"] = {
+        "mode": mode.value,
+        "composition": _stated_composition(doc).with_knob_defaults().to_wire(),
+        "identity_provider": identity_provider,
+        "approval": {
+            "resolver": _get_str(approval, "resolver"),
+            "redactor": _get_str(approval, "redactor"),
+        },
+        "posture": {
+            "tool_seam_host_error": "terminate"
+            if _get_str(sub("posture"), "tool_seam_host_error") == "terminate"
+            else "continue",
+        },
+        "failure": {"on_error": on_error_default.value},
+        "timeouts": {
+            "interceptor_ms": interceptor_ms,
+            "approval_resolver_ms": approval_resolver_ms,
+        },
+        "records": {"max_buffered": max_buffered},
+    }
+    out["surface"] = {
+        "interception_points": _points_sorted(surface["interception_points"]),
+        "capabilities": sorted(surface["capabilities"]),
+        "profiles": {p.value: k.to_wire() for p, k in surface["profiles"].items()},
+        "buffered_output": surface["buffered_output"],
+        "declaration_versions": sorted(surface["declaration_versions"]),
+    }
+    if surface["exposure_bound"] is not None:
+        out["surface"]["exposure_bound"] = surface["exposure_bound"]
+    out["bindings"] = bindings
+    ext = _object_at(doc, "extensions")
+    out["extensions"] = dict(ext) if ext is not None else {}
+    return out
+
+
+def _resolve_surface_only(doc: dict[str, Any], surface: HostSurface) -> dict[str, Any]:
+    """Steps 7 (filled) and 8: resolve a validated declaration against
+    the host's code surface without a registry. The CTK uses this on a
+    harness's own document to learn the surface a run is assessed
+    against (§7.7.9)."""
+    surface.validate()
+    # §7.7.2: the host may accept fewer versions than this SDK does (a
+    # host still on 1.0 refuses a 1.1 document). That is the same
+    # refusal as an SDK that does not know the version, with the
+    # host's set as the accepted set.
+    version = doc.get("declaration")
+    if not isinstance(version, str) or version not in surface.declaration_versions:
+        raise _version_error(
+            f"declaration {version!r} is not accepted by this host",
+            sorted(surface.declaration_versions),
+        )
+    _check_consistency(doc, surface)
+    resolved = _fill(doc, surface)
+    _check_surface(resolved, surface)
+    return resolved
+
+
+def resolve_document(
+    text: str, surface: HostSurface, names: Mapping[str, Sequence[str]]
+) -> dict[str, Any]:
+    """Steps 2 to 10 of §7.7.6 in pure Python: a direct port of the
+    core's ``resolve``, reached the same way the FFI's own
+    ``declaration_resolve`` used to be. Raises :class:`DeclarationError`
+    on refusal."""
+    value = _parse_document(text)
+    if not isinstance(value, dict):
+        raise _single(DeclarationErrorClass.MALFORMED, "", "document root is not a JSON object")
+    _check_version(value)
+    _check_spec(value)
+    _check_unknown_fields(value)
+    _check_fields(value)
+    _check_consistency(value, None)
+    resolved = _resolve_surface_only(value, surface)
+    _check_names(resolved, names)
+    return resolved
 
 
 class HostRegistry:
@@ -688,28 +2036,14 @@ class HostRegistry:
             "kinds": sorted([*self._kinds, *self._managed_kinds]),
         }
 
-    def _host_json(self) -> str:
-        return _compact({"surface": self._surface.to_wire(), **self.names()})
-
     def resolve(self, declaration: HostDeclaration) -> ResolvedDeclaration:
-        """Steps 2 to 10 of §7.7.6 in the core: validate the document and
-        resolve it against this registry's surface and names. Raises
+        """Steps 2 to 10 of §7.7.6: validate the document and resolve it
+        against this registry's surface and names. Raises
         :class:`DeclarationError` on refusal. Does not run the kind
         resolvers (step 11); :meth:`InterceptionEmitter.from_declaration`
         does, and builds the emitter."""
-        try:
-            resolved = _core.declaration_resolve(declaration.text, self._host_json())
-        except _core.AgentHooksCoreError as e:
-            code = str(getattr(e, "code", ""))
-            if code.startswith("declaration_error:"):
-                raise DeclarationError._from_core(e) from None
-            # The core rejected this SDK's own description of its code,
-            # never the document: a defect here, not a refusal.
-            raise RuntimeError(
-                f"host registry description rejected by the core ({code}): "
-                f"{getattr(e, 'detail', e)}"
-            ) from None
-        return ResolvedDeclaration(json.loads(resolved))
+        resolved = resolve_document(declaration.text, self._surface, self.names())
+        return ResolvedDeclaration(resolved)
 
     # Looked up again at construction time, so bookkeeping drift between
     # the names the core checked and what this registry holds fails
@@ -1117,7 +2451,7 @@ class ResolvedDeclaration:
 
     def canonical_json(self) -> str:
         """RFC 8785 canonical JSON of the resolved form."""
-        return _core.canonical_json(_compact(self._wire))
+        return canonical.canonical_json(self._wire)
 
     @property
     def version(self) -> str:

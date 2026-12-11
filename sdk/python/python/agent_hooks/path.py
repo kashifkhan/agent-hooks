@@ -2,10 +2,11 @@
 
 """``$target`` JSONPath subset: parse, resolve, apply transforms (§5.2).
 
-Delegates to the Rust core (``agent_hooks._core``). The parse/resolve
-helpers remain pure-Python for callers that need segment introspection
-without a JSON round-trip; ``apply`` — the security-relevant path — goes
-through the core so behaviour is identical across SDKs.
+Grammar per ``spec/draft/schema/path-grammar.abnf``: root + dot-member +
+bracket-index + bracket-member only. Pure-Python port of
+``sdk/rust/core/src/path.rs``; no nested path/key may create a new
+member or extend an array — every intermediate and leaf segment must
+already resolve, mirroring the Rust core exactly (no auto-vivification).
 """
 
 from __future__ import annotations
@@ -14,9 +15,8 @@ import json
 import re
 from typing import Any
 
-from agent_hooks import _core
 from agent_hooks._marshal import dumps
-from agent_hooks._types import HostError
+from agent_hooks._types import HostError, HostErrorException
 
 _ROOT_RE = re.compile(r"^\$(target|policy_target)")
 _SEGMENT_RE = re.compile(
@@ -29,20 +29,12 @@ _SEGMENT_RE = re.compile(
 )
 
 
-class PathError(ValueError):
+class PathError(HostErrorException):
     """A transform path failed to parse or resolve."""
-
-    def __init__(self, host_error: HostError, detail: str) -> None:
-        self.host_error = host_error
-        super().__init__(f"{host_error.value}: {detail}")
 
 
 def parse(path: str) -> list[str | int]:
-    """Parse a §5.2 path into segments. Raises :class:`PathError`.
-
-    Local implementation retained for introspection only; the grammar is
-    identical to ``sdk/rust/core/src/path.rs``.
-    """
+    """Parse a §5.2 path into segments. Raises :class:`PathError`."""
     m = _ROOT_RE.match(path)
     if not m:
         raise PathError(
@@ -65,28 +57,54 @@ def parse(path: str) -> list[str | int]:
     return segs
 
 
+def _step(cur: Any, seg: str | int) -> Any:
+    if isinstance(seg, str):
+        if isinstance(cur, dict) and seg in cur:
+            return cur[seg]
+    elif isinstance(cur, list) and 0 <= seg < len(cur):
+        return cur[seg]
+    raise PathError(HostError.TRANSFORM_INVALID, f"segment {seg!r} did not resolve")
+
+
 def resolve(target: Any, path: str) -> Any:
     """Return the value at ``path`` within ``target``."""
     cur = target
     for seg in parse(path):
-        try:
-            cur = cur[seg]
-        except (KeyError, IndexError, TypeError) as e:
-            raise PathError(
-                HostError.TRANSFORM_INVALID, f"segment {seg!r} did not resolve: {e}"
-            ) from e
+        cur = _step(cur, seg)
     return cur
 
 
 def apply(target: Any, path: str, value: Any) -> Any:
     """Return ``target`` with the value at ``path`` replaced by ``value``.
 
-    Delegates to the Rust core. Returns a new object (deep copy semantics
-    across the FFI boundary); ``target`` is not mutated.
+    Returns a new object; ``target`` is not mutated. When ``path`` is the
+    bare root, ``value`` is returned directly. Every intermediate and
+    leaf segment must already resolve in ``target`` — this never creates
+    a new member or extends an array (§5.2: transforms replace, never
+    grow, the target shape).
     """
-    try:
-        out = _core.apply_transform(dumps(target), path, dumps(value))
-    except _core.AgentHooksCoreError as e:
-        code = getattr(e, "code", HostError.TRANSFORM_INVALID.value)
-        raise PathError(HostError(code), str(e)) from e
-    return json.loads(out)
+    # §4.4 marshalling guard (fail closed on non-finite numbers), and a
+    # JSON round-trip deep copy so `target`/`value` are plain JSON
+    # containers (e.g. tuples given for `target` become mutable lists)
+    # independent of the caller's objects, matching the isolation the
+    # Rust core gives for free by deserializing a fresh `Value` at the
+    # FFI boundary.
+    dumps(target)
+    dumps(value)
+    segs = parse(path)
+    if not segs:
+        return json.loads(dumps(value))
+    out = json.loads(dumps(target))
+    cur = out
+    for seg in segs[:-1]:
+        cur = _step(cur, seg)
+    last = segs[-1]
+    if isinstance(last, str):
+        if not (isinstance(cur, dict) and last in cur):
+            raise PathError(HostError.TRANSFORM_INVALID, f"segment {last!r} did not resolve")
+        cur[last] = value
+    else:
+        if not (isinstance(cur, list) and 0 <= last < len(cur)):
+            raise PathError(HostError.TRANSFORM_INVALID, f"segment {last!r} did not resolve")
+        cur[last] = value
+    return out

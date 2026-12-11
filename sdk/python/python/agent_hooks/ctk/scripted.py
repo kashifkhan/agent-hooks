@@ -2,26 +2,26 @@
 
 """CTK-supplied interceptor/resolver that replay a vector's scripts.
 
-Rule evaluation delegates to the Rust core (``_core.ctk_scripted_*``);
-this module keeps only the recording wrapper (which must capture what
-the *native* harness passed, so it stays per-language) and the
-Approval type marshalling.
+Rule evaluation is pure Python (:mod:`agent_hooks.ctk.engine`); this
+module keeps the recording wrapper (which must capture what the
+*native* harness passed, so it stays per-language) and the Approval
+type marshalling.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
-import json
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_hooks import _core
-from agent_hooks._marshal import dumps
-from agent_hooks._types import ManagedInterceptorOutcome, Verdict
+from agent_hooks import enforce
+from agent_hooks._types import ManagedInterceptorOutcome, Transform, Verdict
 from agent_hooks.approval import ApprovalOutcome, ApprovalRequest, ApprovalResolution
 from agent_hooks.context import AgentContext
+from agent_hooks.ctk import engine as _engine
 
 #: ``fault: hang`` grace (seconds) for a path with no bound to honour:
 #: the interceptor returns allow once the bound plus this grace has
@@ -50,20 +50,16 @@ async def _hang_then_allow() -> dict[str, Any]:
 
 @dataclass(slots=True)
 class ScriptedInterceptor:
-    """Replays a vector's ``interceptor_script`` via the Rust core."""
+    """Replays a vector's ``interceptor_script``."""
 
     rules: list[dict[str, Any]]
-    _rules_json: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        self._rules_json = dumps(self.rules)
 
     def evaluate(self, context: AgentContext) -> dict[str, Any]:
         """The matched rule's wire verdict, or ``{"__ctk_fault__": ...}``."""
-        w: dict[str, Any] = json.loads(
-            _core.ctk_scripted_intercept(self._rules_json, dumps(context))
-        )
-        return w
+        # Deep-copied so a caller mutating the result (or a later call
+        # reusing the same matched rule) never aliases this instance's
+        # own ``rules``.
+        return copy.deepcopy(_engine.scripted_intercept(self.rules, context))
 
     def intercept(self, context: AgentContext) -> dict[str, Any] | Awaitable[dict[str, Any]]:
         w = self.evaluate(context)
@@ -151,33 +147,28 @@ def redact_paths(ctx: AgentContext, paths: list[str]) -> AgentContext:
     """§9 redaction seam, CTK convention: each listed path is replaced
     with ``"[redacted]"`` via the §5.2/§4.3 transform machinery; a path
     that does not resolve at the escalating point is left untouched."""
-    out = dumps(ctx)
+    out = copy.deepcopy(ctx)
     for path in paths:
-        try:
-            out = _core.apply_transform_ctx(out, path, '"[redacted]"')
-        except Exception:  # noqa: BLE001 - an unresolvable path is skipped
-            continue
-    redacted: AgentContext = json.loads(out)
-    return redacted
+        with contextlib.suppress(Exception):
+            enforce.apply_transform_to_ctx(out, Transform(path, "[redacted]"))
+    return out
 
 
 @dataclass(slots=True)
 class ScriptedResolver:
-    """Replays a vector's ``approval_script`` via the Rust core."""
+    """Replays a vector's ``approval_script``."""
 
     rules: list[dict[str, Any]]
-    _rules_json: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        self._rules_json = dumps(self.rules)
+    #: The wire version the §5 gate validates a scripted verdict under.
+    spec: str
 
     def resolve(self, request: ApprovalRequest) -> ApprovalResolution:
         # §10.1: identity may be None (null provider). The scripted
         # engine works in strings; "" round-trips to None below.
         request_identity = request.context_identity or ""
-        r = json.loads(
-            _core.ctk_scripted_resolve(self._rules_json, dumps(request.context), request_identity)
-        )
+        # Deep-copied for the same reason as ScriptedInterceptor.evaluate:
+        # isolate the caller from this instance's own ``rules``.
+        r = copy.deepcopy(_engine.scripted_resolve(self.rules, request.context, request_identity))
         if "__ctk_fault__" in r:
             # Fault injection: exercise §9 approval_resolver_failed.
             raise RuntimeError("ctk scripted fault: raise")
@@ -187,5 +178,5 @@ class ScriptedResolver:
             context_identity=(
                 None if echoed == "" and request.context_identity is None else echoed
             ),
-            verdict=Verdict.from_wire(r["verdict"]) if "verdict" in r else None,
+            verdict=Verdict.from_wire(r["verdict"], self.spec) if "verdict" in r else None,
         )

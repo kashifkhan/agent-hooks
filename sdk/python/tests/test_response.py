@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 from agent_hooks import (
     SPEC_VERSION_0_1,
-    AgentHooksCoreError,
     Decision,
     InterceptorResponse,
     canonical_json,
@@ -35,9 +34,9 @@ def test_shared_valid_responses(case: dict[str, str]) -> None:
 
 @pytest.mark.parametrize("case", FIXTURE["invalid"], ids=lambda case: case["name"])
 def test_shared_invalid_responses(case: dict[str, str]) -> None:
-    with pytest.raises(AgentHooksCoreError) as error:
+    with pytest.raises(ValueError) as error:
         InterceptorResponse.parse(case["input"], SPEC_VERSION_0_1)
-    assert error.value.code == FIXTURE["invalid_error"]
+    assert error.value.host_error.value == FIXTURE["invalid_error"]
 
 
 @pytest.mark.parametrize("case", FIXTURE["metadata_bounds"], ids=lambda case: case["name"])
@@ -51,9 +50,9 @@ def test_metadata_boundaries(case: dict) -> None:
     if case["valid"]:
         InterceptorResponse.parse(value, SPEC_VERSION_0_1)
     else:
-        with pytest.raises(AgentHooksCoreError) as error:
+        with pytest.raises(ValueError) as error:
             InterceptorResponse.parse(value, SPEC_VERSION_0_1)
-        assert error.value.code == FIXTURE["invalid_error"]
+        assert error.value.host_error.value == FIXTURE["invalid_error"]
 
 
 def test_serialization_prefers_bare_verdict_without_metadata() -> None:

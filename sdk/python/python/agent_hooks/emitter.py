@@ -3,15 +3,16 @@
 """Host-side emitter: dispatch context → interceptors → composition →
 combined verdict → record (§6–§10).
 
-Per-language orchestrator over the Rust core:
+Per-language orchestrator over the shared spec:
 
 - Interceptor dispatch (§7) and approval-seam resolution (§9) stay here
   because they call back into user Python code.
-- Verdict validation (§5), severity-max aggregation (§7.3, via
-  ``_core.compose_aggregate``), transform application (§5.2), identity
-  computation (§10.2), record finalization (§10.3), and target
-  write-back (§4.3) delegate to ``agent_hooks._core`` so behaviour is
-  byte-identical across SDKs.
+- Verdict validation (§5, via :mod:`agent_hooks._types`), severity-max
+  aggregation (§7.3, via :func:`agent_hooks.composition.compose_aggregate`),
+  transform application (§5.2, via :mod:`agent_hooks.path`), identity
+  computation (§10.2, via :mod:`agent_hooks.canonical`), and record
+  finalization (§10.3, via :mod:`agent_hooks.enforce`) are all pure
+  Python so behaviour is byte-identical across SDKs.
 
 Composition is host configuration (§7.1): the profile is set on the
 emitter (default ``sequential/first_deny, on_approval: stop``) and
@@ -78,7 +79,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from agent_hooks import _core
+from agent_hooks import canonical, composition, enforce
 from agent_hooks import declaration as _declaration
 from agent_hooks._marshal import dumps
 from agent_hooks._types import (
@@ -88,13 +89,14 @@ from agent_hooks._types import (
     Decision,
     EnforcementMode,
     HostError,
+    HostErrorException,
     InterceptionPoint,
     InterceptionRecord,
     ManagedInterceptorOutcome,
     OnError,
     Verdict,
     VerdictSummary,
-    Warning,
+    control_failure_substitute,
     require_spec_version,
 )
 from agent_hooks.approval import (
@@ -102,7 +104,12 @@ from agent_hooks.approval import (
     ApprovalRequest,
     ApprovalResolver,
 )
-from agent_hooks.composition import CompositionConfig, CompositionProfile, OnApproval
+from agent_hooks.composition import (
+    CompositionConfig,
+    CompositionProfile,
+    OnApproval,
+    compose_aggregate,
+)
 from agent_hooks.context import AgentContext
 from agent_hooks.declaration import (
     BindingContext,
@@ -137,6 +144,8 @@ class IdentityProvider:
 
 
 def _host_error_of(e: Exception, default: HostError) -> HostError:
+    if isinstance(e, HostErrorException):
+        return e.host_error
     try:
         return HostError(getattr(e, "code", ""))
     except ValueError:
@@ -149,58 +158,9 @@ def _is_host_synthesized(v: Verdict) -> bool:
     return v.reason is not None and v.reason.startswith("host_error:")
 
 
-def _replace(v: Verdict, **kw: Any) -> Verdict:
-    """``dataclasses.replace`` without re-running the §5 constructor
-    gate (the verdict may carry a host-synthesized reason)."""
-    out = object.__new__(Verdict)
-    for f in (
-        "decision",
-        "reason",
-        "message",
-        "warnings",
-        "approval",
-        "transform",
-        "evidence",
-        "result_labels",
-    ):
-        object.__setattr__(out, f, kw.get(f, getattr(v, f)))
-    return out
-
-
-def _union_warnings(pool: list[Verdict]) -> tuple[Warning, ...]:
-    """First-seen-ordered union of ``warnings`` from every verdict (§7.3)."""
-    out: list[Warning] = []
-    for v in pool:
-        for w in v.warnings:
-            if w not in out:
-                out.append(w)
-    return tuple(out)
-
-
-def _union_labels(pool: list[Verdict]) -> tuple[str, ...]:
-    """First-seen-ordered union of ``result_labels`` from every **permit**
-    verdict (§7.3; §5.4 drops labels when the emission does not proceed)."""
-    out: list[str] = []
-    for v in pool:
-        if not v.decision.permits:
-            continue
-        for label in v.result_labels:
-            if label not in out:
-                out.append(label)
-    return tuple(out)
-
-
 def _with_unions(combined: Verdict, pool: list[Verdict]) -> Verdict:
     """Apply the §7.3 metadata unions to a combined verdict."""
-    kw: dict[str, Any] = {}
-    warnings = _union_warnings(pool)
-    if warnings:
-        kw["warnings"] = warnings
-    if combined.decision.permits:
-        labels = _union_labels(pool)
-        if labels:
-            kw["result_labels"] = labels
-    return _replace(combined, **kw) if kw else combined
+    return composition.with_unions(combined, pool)
 
 
 def _summaries(
@@ -250,22 +210,6 @@ class _Settled:
 
     verdict: Verdict
     substituted_for: str | None = None
-
-
-def _envelope_only(ctx: AgentContext) -> dict[str, Any]:
-    """The record-relevant envelope of a context that could not cross
-    the FFI boundary intact (§10.3: interception_point, session, sequence)."""
-    out: dict[str, Any] = {}
-    ip = ctx.get("interception_point")
-    if isinstance(ip, str):
-        out["interception_point"] = ip
-    session = ctx.get("session")
-    if isinstance(session, dict) and isinstance(session.get("id"), str):
-        out["session"] = {"id": session["id"]}
-    seq = ctx.get("sequence")
-    if isinstance(seq, int) and not isinstance(seq, bool):
-        out["sequence"] = seq
-    return out
 
 
 @dataclass(slots=True)
@@ -865,9 +809,10 @@ class InterceptionEmitter:
         try:
             # §4.4 marshalling guard: a context the wire cannot carry
             # (NaN/Infinity) fails closed before any interceptor runs.
+            dumps(ctx)
             # §4/§6.3: an invalid envelope is denied before any
             # interceptor or identity provider sees it.
-            _core.validate_envelope(dumps(ctx))
+            canonical.validate_envelope(ctx)
             if ctx.get("spec") != self._spec:
                 # §4: one specification version per emission. The context
                 # names a supported version, but not the one this emitter
@@ -881,7 +826,7 @@ class InterceptionEmitter:
                 )
             else:
                 input_identity = self._compute_identity(ctx)
-        except _core.AgentHooksCoreError as e:
+        except HostErrorException as e:
             # §10.2: the default provider rejected the value domain.
             outcome = _Outcome(
                 Verdict.host_error(_host_error_of(e, HostError.CONTEXT_INVALID), str(e))
@@ -945,10 +890,10 @@ class InterceptionEmitter:
         """
         # Deliberately partial basis: only the envelope facts the host
         # still knows. It never passes §4 validation (``spec`` is
-        # absent), so the core's finalize always yields the §10.3
-        # rejection shape — null identities under the declared provider
-        # — and keeps the synthesized ``context_invalid`` deny (with
-        # the host's detail) instead of substituting its own.
+        # absent), so finalize always yields the §10.3 rejection shape
+        # — null identities under the declared provider — and keeps
+        # the synthesized ``context_invalid`` deny (with the host's
+        # detail) instead of substituting its own.
         basis: dict[str, Any] = {
             "interception_point": point.value if isinstance(point, InterceptionPoint) else point
         }
@@ -959,24 +904,15 @@ class InterceptionEmitter:
         if timestamp is not None:
             basis["timestamp"] = timestamp
         verdict = Verdict.host_error(HostError.CONTEXT_INVALID, detail)
-        options: dict[str, Any] = {
-            "input_identity": None,
-            "identity_provider": self._provider_name(),
-            "enforced_identity": None,
-            "decided_by": None,
-            "composition": self._composition.to_wire(),
-            "verdicts": [],
-            "fold_truncated": None,
-            "resolved_by": None,
-            "interceptors_registered": sum(
+        meta = enforce.FinalizeMeta(
+            identity_provider=self._provider_name(),
+            composition=self._composition,
+            interceptors_registered=sum(
                 1 for b in self._interceptors if b.runs_at(_point_of(basis))
             ),
-        }
-        self._stamp_declaration(options)
-        record_json = _core.finalize(
-            dumps(basis), dumps(verdict.to_wire()), self._mode.value, dumps(options)
+            declaration=self._declaration_version(),
         )
-        return self._append(InterceptionRecord.from_core(json.loads(record_json)))
+        return self._append(enforce.finalize(basis, verdict, self._mode, meta))
 
     def _append(self, record: InterceptionRecord) -> InterceptionRecord:
         """Deliver ``record`` to the sink and the bounded buffer (§10.3)."""
@@ -1002,12 +938,11 @@ class InterceptionEmitter:
             return self._identity.name
         return JCS_SHA256
 
-    def _stamp_declaration(self, options: dict[str, Any]) -> None:
+    def _declaration_version(self) -> str | None:
         """§7.7.8: the contract version, present iff this emitter was
         built from a declaration. Never defaulted: a record claims a
         contract only when one governed the host."""
-        if self._declaration is not None:
-            options["declaration"] = self._declaration.version
+        return self._declaration.version if self._declaration is not None else None
 
     def _active(self, ctx: AgentContext) -> list[_Bound]:
         """The interceptors bound at the context's point, in dispatch
@@ -1022,48 +957,34 @@ class InterceptionEmitter:
             return None
         if isinstance(self._identity, IdentityProvider):
             return self._identity.fn(ctx)
-        return _core.context_identity(dumps(ctx))
+        return canonical.context_identity(ctx)
 
     def _finalize(
         self, ctx: AgentContext, outcome: _Outcome, input_identity: str | None
     ) -> InterceptionRecord:
-        """Build the §10.3 record via ``_core.finalize``."""
+        """Build the §10.3 record (see ``agent_hooks.enforce.finalize``)."""
         declared = self._provider_name()
-        options: dict[str, Any] = {
-            "input_identity": input_identity,
-            "identity_provider": declared,
-            # Custom providers only; jcs-sha256 is computed core-side
-            # from the post-composition context.
-            "enforced_identity": None,
-            "decided_by": outcome.decided_by,
-            "composition": self._composition.to_wire(),
-            "verdicts": [s.to_wire() for s in outcome.verdicts],
-            "fold_truncated": outcome.fold_truncated,
-            "resolved_by": outcome.resolved_by,
-            "interceptors_registered": len(self._active(ctx)),
-        }
-        self._stamp_declaration(options)
+        # Custom providers only; jcs-sha256 is computed by finalize
+        # itself from the post-composition context.
+        enforced_identity: str | None = None
         if isinstance(self._identity, IdentityProvider) and input_identity is not None:
             try:
-                options["enforced_identity"] = self._identity.fn(ctx)
+                enforced_identity = self._identity.fn(ctx)
             except Exception:  # noqa: BLE001 — honest absence over failure
-                options["enforced_identity"] = None
-        verdict_json = dumps(outcome.combined.to_wire())
-        try:
-            record_json = _core.finalize(dumps(ctx), verdict_json, self._mode.value, dumps(options))
-        except ValueError:
-            # The context cannot cross the FFI boundary intact (the
-            # emission already failed closed above); record the envelope
-            # only, with null identities — honest absence (§10.1).
-            options["identity_provider"] = None
-            options["enforced_identity"] = None
-            record_json = _core.finalize(
-                dumps(_envelope_only(ctx)), verdict_json, self._mode.value, dumps(options)
-            )
-        record = InterceptionRecord.from_core(json.loads(record_json))
-        if record.identity_provider != declared:
-            record = dataclasses.replace(record, identity_provider=declared)
-        return record
+                enforced_identity = None
+        meta = enforce.FinalizeMeta(
+            input_identity=input_identity,
+            identity_provider=declared,
+            enforced_identity=enforced_identity,
+            decided_by=outcome.decided_by,
+            composition=self._composition,
+            verdicts=tuple(outcome.verdicts),
+            fold_truncated=outcome.fold_truncated,
+            resolved_by=outcome.resolved_by,
+            interceptors_registered=len(self._active(ctx)),
+            declaration=self._declaration_version(),
+        )
+        return enforce.finalize(ctx, outcome.combined, self._mode, meta)
 
     # -------------------------------------------------------------------------
 
@@ -1099,11 +1020,14 @@ class InterceptionEmitter:
             return self._settle(ctx, idx, bound, called)
         try:
             wire = called.to_wire() if isinstance(called, Verdict) else called
-            # §5 gate in the core; from_wire re-types the normalized JSON.
-            return _Settled(
-                Verdict.from_wire(json.loads(_core.validate_verdict(self._spec, dumps(wire))))
-            )
-        except _core.AgentHooksCoreError as e:
+            # §4.4 marshalling guard (fail closed on non-finite numbers),
+            # and a JSON round-trip so e.g. a tuple an interceptor
+            # returned for "warnings" normalizes to a JSON array, as it
+            # would have crossing the old FFI boundary as text.
+            wire = json.loads(dumps(wire))
+            # §5 gate, now a pure-Python re-type-and-validate.
+            return _Settled(Verdict.from_wire(wire, self._spec))
+        except HostErrorException as e:
             failure = _CallFailure(_host_error_of(e, HostError.VERDICT_INVALID), str(e))
         except Exception as e:  # noqa: BLE001 (non-JSON return etc.)
             failure = _CallFailure(HostError.VERDICT_INVALID, str(e))
@@ -1135,9 +1059,9 @@ class InterceptionEmitter:
     ) -> _CallFailure | Any:
         """One managed interceptor call (§6.3.1, §7): not wrapped in the
         timer, handed the resolved bound, mapped from its typed outcome
-        by the core (``_core.managed_outcome``) so every SDK records the
-        same reason and the same continuable flag. Returns the raw
-        verdict for the §5 gate or the failure."""
+        the same way every SDK's core does, so they record the same
+        reason and the same continuable flag. Returns the raw verdict
+        for the §5 gate or the failure."""
         try:
             raw = bound.interceptor.intercept_managed(  # type: ignore[union-attr]
                 copy.deepcopy(ctx), limit
@@ -1155,16 +1079,18 @@ class InterceptionEmitter:
         if raw.kind == "verdict":
             # The verdict crosses the same §5 gate as any interceptor's.
             return raw.verdict
-        try:
-            mapped = json.loads(_core.managed_outcome(self._spec, dumps(raw.to_wire())))
-        except Exception as e:  # noqa: BLE001 (an outcome the core does not know)
-            return _CallFailure(HostError.VERDICT_INVALID, str(e))
-        failure = mapped["failure"]
-        return _CallFailure(
-            HostError(failure["reason"]),
-            failure.get("detail"),
-            continuable=bool(failure["continuable"]),
-        )
+        if raw.kind == "timeout":
+            return _CallFailure(HostError.INTERCEPTOR_TIMEOUT, continuable=True)
+        if raw.kind == "cancelled":
+            # Never a timeout, never one of the three covered failures
+            # — a cancellation must not be continued (§6.3.1).
+            return _CallFailure(
+                HostError.INTERCEPTOR_FAILED,
+                "managed interceptor was cancelled (see spec 6.3)",
+                continuable=False,
+            )
+        # kind == "failed": the raise failure of §6.3.
+        return _CallFailure(HostError.INTERCEPTOR_FAILED, raw.detail, continuable=True)
 
     def _settle(
         self, ctx: AgentContext, idx: int, bound: _Bound, failure: _CallFailure
@@ -1186,16 +1112,13 @@ class InterceptionEmitter:
         # ``interceptor-<index>`` with the registration index written as
         # a decimal integer, as in the Rust core and the C ABI.
         binding = bound.name if bound.name is not None else f"interceptor-{idx}"
-        request: dict[str, Any] = {"binding": binding, "reason": failure.reason.value, "index": idx}
         point = _point_of(ctx)
-        if point is not None:
-            request["interception_point"] = point.value
         try:
-            # Built in the core so every SDK writes the same bytes; a
+            # Built in one place so every SDK writes the same bytes; a
             # reason outside the three covered failures is refused there.
-            out = json.loads(_core.control_failure_substitute(dumps(request)))
-            notice = ControlFailureNotice._from_core(out["notice"])
-            substitute = Verdict._from_core(out["verdict"])
+            substitute, substituted_for, notice = control_failure_substitute(
+                binding, failure.reason, index=idx, interception_point=point
+            )
         except Exception as e:  # noqa: BLE001 (fail closed)
             return deny(
                 f"control failure substitution refused ({type(e).__name__}); the deny stands"
@@ -1212,7 +1135,7 @@ class InterceptionEmitter:
             self._notifier(notice)
         except Exception:  # noqa: BLE001 (a notice that failed means no continuation)
             return deny("control failure notifier raised; the deny stands (see spec 6.3.1)")
-        return _Settled(substitute, str(out["substituted_for"]))
+        return _Settled(substitute, substituted_for)
 
     async def _dispatch_first_deny(self, ctx: AgentContext, active: list[_Bound]) -> _Outcome:
         """``sequential/first_deny`` (§7.4): fold-through, first deny
@@ -1351,29 +1274,24 @@ class InterceptionEmitter:
         active: list[_Bound],
         subs: list[str | None] | None = None,
     ) -> _Outcome:
-        """Severity-max aggregation (§7.3, core-side) + winner handling,
-        shared by ``sequential/run_all`` and the parallel profiles.
+        """Severity-max aggregation (§7.3) + winner handling, shared by
+        ``sequential/run_all`` and the parallel profiles.
 
-        The core returns the combined verdict with §7.3 unions applied,
-        plus ``consult`` (combined is a liftable deny the profile says
-        to consult — environment checks stay here) and
-        ``apply_transform`` (parallel-only single winning transform,
-        not yet applied)."""
-        agg = json.loads(
-            _core.compose_aggregate(
-                self._spec,
-                dumps(self._composition.to_wire()),
-                dumps([v.to_wire() for v in all_v]),
-            )
-        )
-        combined = Verdict._from_core(agg["combined"])
+        :func:`composition.compose_aggregate` returns the combined
+        verdict with §7.3 unions applied, plus ``consult`` (combined is
+        a liftable deny the profile says to consult — environment
+        checks stay here) and ``apply_transform`` (parallel-only single
+        winning transform, not yet applied)."""
+        agg = compose_aggregate(self._spec, self._composition, all_v)
+        combined = agg["combined"]
         decided_by: int | None = agg["decided_by"]
         subs = subs or []
-        # The core's summaries carry no names or substituted_for; both
-        # are host facts attached positionally (§10.3, §6.3.1).
+        # compose_aggregate's summaries carry no names or
+        # substituted_for; both are host facts attached positionally
+        # (§10.3, §6.3.1).
         verdicts = tuple(
             dataclasses.replace(
-                VerdictSummary.from_wire(s),
+                s,
                 name=active[i].name if i < len(active) else None,
                 substituted_for=subs[i] if i < len(subs) else None,
             )
@@ -1417,19 +1335,11 @@ class InterceptionEmitter:
             return Verdict.host_error(HostError.TRANSFORM_INVALID)
         try:
             if self._mode is EnforcementMode.ENFORCE:
-                new_ctx = json.loads(
-                    _core.apply_transform_ctx(
-                        dumps(ctx), v.transform.path, dumps(v.transform.value)
-                    )
-                )
-                ctx.clear()
-                ctx.update(new_ctx)
+                enforce.apply_transform_to_ctx(ctx, v.transform)
             else:
-                _core.validate_transform_ctx(dumps(ctx), v.transform.path, dumps(v.transform.value))
-        except _core.AgentHooksCoreError as e:
-            return Verdict.host_error(_host_error_of(e, HostError.TRANSFORM_INVALID), str(e))
-        except ValueError as e:
-            return Verdict.host_error(HostError.TRANSFORM_INVALID, str(e))
+                enforce.validate_transform(ctx, v.transform)
+        except HostErrorException as e:
+            return Verdict.host_error(e.host_error, str(e))
         return v
 
     async def _consult(self, ctx: AgentContext, verdict: Verdict) -> tuple[Verdict, bool] | None:
@@ -1470,7 +1380,7 @@ class InterceptionEmitter:
         # and after any redaction.
         try:
             identity = self._compute_identity(presented)
-        except _core.AgentHooksCoreError as e:
+        except HostErrorException as e:
             return (
                 Verdict.host_error(_host_error_of(e, HostError.CONTEXT_INVALID), str(e)),
                 False,
@@ -1516,9 +1426,9 @@ class InterceptionEmitter:
         try:
             # §9: the resolver's verdict crosses the same §5 gate as an
             # interceptor's.
-            rv = Verdict.from_wire(
-                json.loads(_core.validate_verdict(self._spec, dumps(res.verdict.to_wire())))
-            )
+            wire = res.verdict.to_wire()
+            dumps(wire)  # §4.4 marshalling guard: fail closed on non-finite numbers.
+            rv = Verdict.from_wire(wire, self._spec)
         except Exception as e:  # noqa: BLE001
             return Verdict.host_error(HostError.VERDICT_INVALID, str(e)), False
         # §9: outcome/decision must agree — approve MUST carry a permit,

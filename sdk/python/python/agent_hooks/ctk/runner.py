@@ -3,8 +3,8 @@
 """CTK runner: load vectors, drive a harness, assert ``expect``.
 
 The assertion engine, capability skip check, and scripted
-interceptor/resolver evaluation live in the Rust core
-(``_core.ctk_*``). This module keeps only:
+interceptor/resolver evaluation live in :mod:`agent_hooks.ctk.engine`
+(pure Python). This module keeps only:
 
 - vector file globbing (filesystem access stays per-language),
 - the orchestration loop that calls ``harness.setup/run/teardown``
@@ -12,7 +12,7 @@ interceptor/resolver evaluation live in the Rust core
 - the host declaration seam (§7.7.9): the CTK registry, the proof that
   the value, JSON, file and builder construction paths agree, and the
   ``load`` outcome,
-- ``RunRecord`` → wire-JSON marshalling for the core.
+- ``RunRecord`` → wire-dict marshalling for the assertion engine.
 
 Every other language SDK's runner has the same shape.
 """
@@ -28,8 +28,6 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_hooks import _core
-from agent_hooks._marshal import dumps
 from agent_hooks._types import (
     SPEC_VERSION_DRAFT,
     SUPPORTED_SPEC_WIRE_VERSIONS,
@@ -41,6 +39,7 @@ from agent_hooks._types import (
 )
 from agent_hooks.composition import CompositionConfig, CompositionProfile
 from agent_hooks.context import AgentContext
+from agent_hooks.ctk import engine
 from agent_hooks.ctk.harness import Harness, LoadRecord, RunOutcome, RunRecord, Scenario
 from agent_hooks.ctk.scripted import (
     RecordingInterceptor,
@@ -57,6 +56,7 @@ from agent_hooks.declaration import (
     HostRegistry,
     HostSurface,
     KnobSupport,
+    resolve_document,
 )
 
 
@@ -164,7 +164,7 @@ def load_vectors(directory: str | pathlib.Path | None = None) -> list[dict[str, 
     return vectors
 
 
-def _run_record_to_wire(rr: RunRecord, postures: dict[str, str]) -> str:
+def _run_record_to_wire(rr: RunRecord, postures: dict[str, str]) -> dict[str, Any]:
     wire: dict[str, Any] = {
         "outcome": rr.outcome.value,
         "final_output": rr.final_output,
@@ -181,7 +181,7 @@ def _run_record_to_wire(rr: RunRecord, postures: dict[str, str]) -> str:
     }
     if rr.load is not None:
         wire["load"] = rr.load.to_wire()
-    return dumps(wire)
+    return wire
 
 
 # ---- host declaration seam (§7.7.9) -------------------------------------------
@@ -191,7 +191,7 @@ class _Scripts:
     """The scripted interceptors and resolver a vector carries, shared
     by the field-based and the declaration path."""
 
-    def __init__(self, vector: dict[str, Any]) -> None:
+    def __init__(self, vector: dict[str, Any], spec: str) -> None:
         # Multi-interceptor vectors (§7.4 fold-through) use
         # interceptor_scripts; single-interceptor vectors use
         # interceptor_script. An empty interceptor_scripts registers
@@ -202,6 +202,9 @@ class _Scripts:
         self.scripts: list[list[dict[str, Any]]] = [list(s) for s in scripts]
         self.approval: list[dict[str, Any]] = list(vector.get("approval_script") or [])
         self.redact: list[str] = list(vector.get("redact_for_approval") or [])
+        #: The wire version the vector runs under (§5 gate for a
+        #: scripted resolver's replayed verdict).
+        self.spec: str = spec
         # Only script 0 records: expect.interceptions describes each
         # emission as the first-registered interceptor saw it. One list
         # is shared, so every binding of script 0 records into it.
@@ -217,7 +220,7 @@ class _Scripts:
         return [self.interceptor(i) for i in range(len(self.scripts))]
 
     def resolver(self) -> ScriptedResolver | None:
-        return ScriptedResolver(self.approval) if self.approval else None
+        return ScriptedResolver(self.approval, spec=self.spec) if self.approval else None
 
     def registry(self, surface: HostSurface) -> HostRegistry:
         """The CTK registry for a declaration vector (§7.7.9): two kinds
@@ -267,7 +270,7 @@ class _Scripts:
             .kind("ctk.scripted", scripted)
             .managed_kind("ctk.managed", managed)
             .identity_provider("ctk-fault", fault)
-            .approval_resolver("ctk-scripted", ScriptedResolver(self.approval))
+            .approval_resolver("ctk-scripted", ScriptedResolver(self.approval, spec=self.spec))
             .approval_redactor("ctk-redact", lambda ctx: redact_paths(ctx, redact))
         )
 
@@ -583,16 +586,8 @@ def _resolve_surface_only(document: dict[str, Any], surface: HostSurface) -> dic
         if isinstance(document.get("bindings"), list)
         else [],
     }
-    host_json = json.dumps({"surface": surface.to_wire(), **names}, separators=(",", ":"))
-    try:
-        out = _core.declaration_resolve(
-            json.dumps(document, allow_nan=False, separators=(",", ":")), host_json
-        )
-    except _core.AgentHooksCoreError as e:
-        if str(getattr(e, "code", "")).startswith("declaration_error:"):
-            raise DeclarationError._from_core(e) from None
-        raise
-    resolved: dict[str, Any] = json.loads(out)
+    text = json.dumps(document, allow_nan=False, separators=(",", ":"))
+    resolved: dict[str, Any] = resolve_document(text, surface, names)
     return resolved
 
 
@@ -613,7 +608,6 @@ def _code_surface(harness: Harness) -> HostSurface:
 async def run_vector(harness: Harness, vector: dict[str, Any]) -> VectorResult:
     vid, title = vector["id"], vector["title"]
     part = str(vector.get("part") or "")
-    vector_json = dumps(vector)
 
     def fail(failures: list[str]) -> VectorResult:
         return VectorResult(vid, title, "fail", failures=failures, part=part)
@@ -654,12 +648,12 @@ async def run_vector(harness: Harness, vector: dict[str, Any]) -> VectorResult:
         posture = getattr(harness, "tool_seam_host_error", "continue")
         on_error = OnError.DENY.value
 
-    skip = json.loads(_core.ctk_should_skip(vector_json, dumps(caps)))
+    skip = engine.should_skip(vector, caps)
     if skip is not None:
         return VectorResult(vid, title, "skip", detail=skip, part=part)
 
     scenario = Scenario.from_wire(vector["scenario"])
-    scripts = _Scripts(vector)
+    scripts = _Scripts(vector, spec=harness_spec)
     mode = EnforcementMode(vector.get("mode", "enforce"))
     # §13.2: composition vectors carry the profile/knobs they apply to;
     # absent means the pre-P-003 default (§7.2).
@@ -731,12 +725,10 @@ async def run_vector(harness: Harness, vector: dict[str, Any]) -> VectorResult:
             harness.teardown()
     rr.load = load
 
-    result = json.loads(
-        _core.ctk_assert(
-            vector_json,
-            dumps(scripts.recorded),
-            _run_record_to_wire(rr, {"tool_seam_host_error": posture, "on_error": on_error}),
-        )
+    result = engine.assert_vector(
+        vector,
+        scripts.recorded,
+        _run_record_to_wire(rr, {"tool_seam_host_error": posture, "on_error": on_error}),
     )
     return VectorResult(
         id=result["id"],

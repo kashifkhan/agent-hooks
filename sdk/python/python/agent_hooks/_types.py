@@ -49,8 +49,20 @@ def require_spec_version(wire: object, what: str = "spec") -> str:
     )
 
 
+def _reserves_host_warnings(spec: str) -> bool:
+    """Whether ``host_warning:*`` is reserved for the host under ``spec``
+    (§11.1): 0.1 reserves ``host_error:*`` only; the draft reserves both."""
+    return spec == SPEC_VERSION_DRAFT
+
+
 #: Name of the default identity provider (§10.1, §10.2).
 JCS_SHA256: Final[str] = "jcs-sha256"
+
+#: §5.3 evidence cap: the maximum UTF-8 byte length of the RFC 8785
+#: canonical serialization of the ``evidence`` member. Enforced by the
+#: §5 wire gate (:meth:`Verdict.from_wire`); a breach fails closed with
+#: ``host_error:verdict_invalid``.
+EVIDENCE_MAX_BYTES: Final[int] = 10240
 
 #: The host declaration contract version this SDK writes and accepts
 #: (§7.7.2). Independent of the wire version (``agent-hooks/<version>``)
@@ -73,6 +85,16 @@ SUPPORTED_DECLARATION_VERSIONS: Final[tuple[str, ...]] = (
 #: check is the core's §5 gate, which runs under the emitter's version, so a
 #: verdict value may carry it and the gate decides.
 _RESERVED_REASON_PREFIXES: Final[tuple[str, ...]] = ("host_error:",)
+
+
+def _require_members(obj: dict[str, Any], allowed: tuple[str, ...]) -> None:
+    """Fail closed when ``obj`` carries a member outside ``allowed`` (§5):
+    the wire gate is a closed schema, not an open one a newer interceptor
+    could smuggle extra members through."""
+    if any(key not in allowed for key in obj):
+        raise HostErrorException(
+            HostError.VERDICT_INVALID, "verdict contains an unknown member (§5)"
+        )
 
 
 class InterceptionPoint(str, Enum):
@@ -161,6 +183,42 @@ class HostError(str, Enum):
             HostError.INTERCEPTOR_TIMEOUT,
             HostError.VERDICT_INVALID,
         }
+
+
+class AgentHooksCoreError(ValueError):
+    """Legacy exception shape of the retired Rust-backed ``_core``
+    extension. ``.code`` was the §11 ``host_error:*`` wire string (or a
+    §7.7.6 ``declaration_error:*`` string) and ``.detail`` its detail
+    text. Nothing in this SDK raises it anymore — :class:`HostErrorException`
+    and :class:`~agent_hooks.declaration.DeclarationError` replaced it in
+    the pure-Python port — but the class stays importable at the same
+    name for API compatibility."""
+
+    code: str
+    detail: str
+
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}")
+
+
+class HostErrorException(ValueError):
+    """A fail-closed refusal carrying a §11 ``host_error:*`` reason and a
+    value-free remediation ``detail`` (§14/TM-09).
+
+    The standard shape pure-Python ports of the Rust core (§10 canonical
+    JSON/identity, §5.2 path transforms, and similar) raise in place of
+    the retired :class:`AgentHooksCoreError`, so callers that pattern-match
+    on ``.host_error`` (e.g. :class:`~agent_hooks.path.PathError`) or
+    duck-type on a string error code work the same regardless of which
+    backend raised it.
+    """
+
+    def __init__(self, host_error: HostError, detail: str) -> None:
+        self.host_error = host_error
+        self.detail = detail
+        super().__init__(f"{host_error.value}: {detail}")
 
 
 class HostWarning(str, Enum):
@@ -253,7 +311,26 @@ class Transform:
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> Transform:
-        return cls(path=obj["path"], value=obj["value"])
+        """Parse per §5.2: strict member set, then the full path-language
+        grammar — the same parser :func:`agent_hooks.path.parse` uses for
+        application, so the gate and apply agree byte-for-byte on what a
+        path means (an absent ``value`` is null: §5.2, the record
+        projection and SDK marshalling both drop it)."""
+        from agent_hooks import path as _path
+
+        _require_members(obj, ("path", "value"))
+        path_raw = obj.get("path")
+        if not isinstance(path_raw, str):
+            raise HostErrorException(HostError.VERDICT_INVALID, "transform.path missing")
+        try:
+            _path.parse(path_raw)
+        except HostErrorException as e:
+            if e.host_error is HostError.TRANSFORM_TARGET_FORBIDDEN:
+                detail = f"transform.path must be rooted at $target (got {path_raw!r})"
+            else:
+                detail = f"transform.path rejected by the §5.2 grammar (got {path_raw!r})"
+            raise HostErrorException(e.host_error, detail) from e
+        return cls(path=path_raw, value=obj.get("value"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +350,17 @@ class Evidence:
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> Evidence:
-        return cls(
-            artefact=obj.get("artefact"),
-            verification_pointers=dict(obj.get("verification_pointers") or {}),
-        )
+        artefact = obj.get("artefact")
+        if artefact is not None and not isinstance(artefact, str):
+            raise HostErrorException(HostError.VERDICT_INVALID, "evidence: artefact: wrong type")
+        pointers = obj.get("verification_pointers") or {}
+        if not isinstance(pointers, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in pointers.items()
+        ):
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "evidence: verification_pointers: wrong type"
+            )
+        return cls(artefact=artefact, verification_pointers=dict(pointers))
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,19 +379,32 @@ class Warning:
         return out
 
     @classmethod
-    def from_wire(cls, obj: Any) -> Warning:
+    def from_wire(cls, obj: Any, *, reserves_host_warnings: bool) -> Warning:
+        """Parse one ``warnings[]`` entry per §5: strict member set, and
+        the spec-conditional reserved-prefix check (§11.1 — the draft
+        reserves ``host_warning:*`` as well as ``host_error:*``)."""
         if not isinstance(obj, dict):
-            raise ValueError("warnings must be an array of objects (§5)")
-        reason = obj.get("reason")
-        if reason is not None and (
-            not isinstance(reason, str) or reason.startswith(_RESERVED_REASON_PREFIXES)
-        ):
-            raise ValueError(
-                "warnings[].reason must be a string not starting with 'host_error:' (§5)"
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "warnings must be an array of objects (§5)"
             )
+        _require_members(obj, ("reason", "message"))
+        reason = obj.get("reason")
+        reserved = isinstance(reason, str) and (
+            reason.startswith("host_error:")
+            or (reserves_host_warnings and reason.startswith("host_warning:"))
+        )
+        if reason is not None and (not isinstance(reason, str) or reserved):
+            detail = "warnings[].reason must be a non-reserved string " + (
+                "(host_error:* and host_warning:* are host-only, §5, §11.1)"
+                if reserves_host_warnings
+                else "(host_error:* is host-only, §5)"
+            )
+            raise HostErrorException(HostError.VERDICT_INVALID, detail)
         message = obj.get("message")
         if message is not None and not isinstance(message, str):
-            raise ValueError("warnings[].message must be string or null")
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "warnings[].message must be string or null"
+            )
         return cls(reason=reason, message=message)
 
 
@@ -352,6 +449,39 @@ class Verdict:
     def is_liftable(self) -> bool:
         """A deny carrying an ``approval`` block (§5.1)."""
         return self.decision is Decision.DENY and self.approval is not None
+
+    def validate(self, spec: str) -> HostError | None:
+        """The semantic (not wire-shape) §5 gate on an already-typed
+        ``Verdict``: the reserved-prefix, approval-only-on-deny,
+        evidence-cap, and transform/decision-consistency checks
+        :meth:`from_wire` applies while parsing untyped JSON, reused
+        here for a verdict built, or round-tripped, outside the wire
+        gate (e.g. :func:`agent_hooks.composition.compose_aggregate`'s
+        per-verdict defense in depth). Returns the violated
+        :class:`HostError`, or ``None`` when ``self`` is valid.
+        """
+        if self.reason is not None and self.reason.startswith("host_error:"):
+            return HostError.VERDICT_INVALID
+        reserves_host_warnings = _reserves_host_warnings(spec)
+        for w in self.warnings:
+            if w.reason is not None and (
+                w.reason.startswith("host_error:")
+                or (reserves_host_warnings and w.reason.startswith("host_warning:"))
+            ):
+                return HostError.VERDICT_INVALID
+        if self.approval is not None and self.decision is not Decision.DENY:
+            return HostError.VERDICT_INVALID
+        if self.evidence is not None:
+            from agent_hooks import canonical as _canonical
+
+            n = len(_canonical.canonical_json(self.evidence.to_wire()).encode())
+            if n > EVIDENCE_MAX_BYTES:
+                return HostError.VERDICT_INVALID
+        if self.decision is Decision.TRANSFORM and self.transform is None:
+            return HostError.VERDICT_INVALID
+        if self.decision is not Decision.TRANSFORM and self.transform is not None:
+            return HostError.VERDICT_INVALID
+        return None
 
     @classmethod
     def allow(cls) -> Verdict:
@@ -399,47 +529,128 @@ class Verdict:
         return out
 
     @classmethod
-    def from_wire(cls, obj: Any) -> Verdict:
+    def from_wire(cls, obj: Any, spec: str) -> Verdict:
+        """Parse and validate an interceptor's (or the §9 approval
+        resolver's) wire return value per §5. ``spec`` (a supported wire
+        string) selects the version-dependent reserved-warning-prefix
+        rule (§11.1). Raises :class:`HostErrorException` (``.host_error``
+        is ``HostError.VERDICT_INVALID`` except for a transform path
+        rejected at the root, which carries
+        ``HostError.TRANSFORM_TARGET_FORBIDDEN``) on any violation; the
+        emitter synthesizes the host-side deny from it.
+        """
+        # Lazy imports: canonical.py/path.py import from this module, so
+        # importing them at module scope here would cycle.
+        from agent_hooks import canonical as _canonical
+
+        _canonical._check_depth(
+            obj,
+            host_error=HostError.VERDICT_INVALID,
+            message="result exceeds the JSON nesting limit (§12.3)",
+        )
         if not isinstance(obj, dict):
-            raise ValueError("verdict must be a JSON object")
+            raise HostErrorException(HostError.VERDICT_INVALID, "verdict must be a JSON object")
+        _require_members(
+            obj,
+            (
+                "decision",
+                "reason",
+                "message",
+                "warnings",
+                "approval",
+                "transform",
+                "evidence",
+                "result_labels",
+            ),
+        )
+
         decision_raw = obj.get("decision")
         # The closed set is three (§5.1): warn is allow+warnings,
         # escalate is deny+approval. The old wire names fail closed.
         try:
             decision = Decision(decision_raw)
         except ValueError as e:
-            raise ValueError(
-                f"verdict.decision invalid: {decision_raw!r} (§5.1: allow|deny|transform)"
+            raise HostErrorException(
+                HostError.VERDICT_INVALID,
+                f"verdict.decision invalid: {decision_raw!r} (§5.1: allow|deny|transform)",
             ) from e
+
         reason = obj.get("reason")
         if reason is not None and not isinstance(reason, str):
-            raise ValueError("verdict.reason must be string or null")
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "verdict.reason must be string or null"
+            )
+        if reason is not None and reason.startswith("host_error:"):
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "verdict.reason MUST NOT start with 'host_error:' (§5)"
+            )
         message = obj.get("message")
         if message is not None and not isinstance(message, str):
-            raise ValueError("verdict.message must be string or null")
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "verdict.message must be string or null"
+            )
+
         raw_warnings = obj.get("warnings")
         if raw_warnings is None:
             raw_warnings = []
         if not isinstance(raw_warnings, list):
-            raise ValueError("warnings must be an array of objects (§5)")
-        warnings = tuple(Warning.from_wire(w) for w in raw_warnings)
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "warnings must be an array of objects (§5)"
+            )
+        reserves_host_warnings = _reserves_host_warnings(spec)
+        warnings = tuple(
+            Warning.from_wire(w, reserves_host_warnings=reserves_host_warnings)
+            for w in raw_warnings
+        )
+
         approval = obj.get("approval")
         if approval is not None and not isinstance(approval, dict):
-            raise ValueError("verdict.approval must be an object (§5)")
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "verdict.approval must be an object (§5)"
+            )
+        if approval is not None and decision is not Decision.DENY:
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "approval block permitted only on deny (§5.1)"
+            )
+
         transform = None
         if obj.get("transform") is not None:
             t = obj["transform"]
-            if not isinstance(t, dict) or "path" not in t or "value" not in t:
-                raise ValueError("verdict.transform must be {path, value}")
+            if not isinstance(t, dict):
+                raise HostErrorException(
+                    HostError.VERDICT_INVALID, "verdict.transform must be {path, value}"
+                )
             transform = Transform.from_wire(t)
+        if decision is Decision.TRANSFORM and transform is None:
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "transform body REQUIRED when decision=='transform' (§5)"
+            )
+        if decision is not Decision.TRANSFORM and transform is not None:
+            raise HostErrorException(
+                HostError.VERDICT_INVALID,
+                "transform body FORBIDDEN when decision!='transform' (§5)",
+            )
+
         evidence = None
         if obj.get("evidence") is not None:
             if not isinstance(obj["evidence"], dict):
-                raise ValueError("verdict.evidence must be an object")
+                raise HostErrorException(
+                    HostError.VERDICT_INVALID, "verdict.evidence must be an object"
+                )
+            _require_members(obj["evidence"], ("artefact", "verification_pointers"))
             evidence = Evidence.from_wire(obj["evidence"])
+            n = len(_canonical.canonical_json(evidence.to_wire()).encode())
+            if n > EVIDENCE_MAX_BYTES:
+                raise HostErrorException(
+                    HostError.VERDICT_INVALID,
+                    f"evidence canonical size {n} exceeds {EVIDENCE_MAX_BYTES} bytes (§5.3)",
+                )
+
         labels = obj.get("result_labels") or []
         if not isinstance(labels, list) or not all(isinstance(s, str) for s in labels):
-            raise ValueError("verdict.result_labels must be an array of strings")
+            raise HostErrorException(
+                HostError.VERDICT_INVALID, "result_labels must be an array of strings"
+            )
         return cls(
             decision=decision,
             reason=reason,
@@ -564,6 +775,55 @@ class Verdict:
 
 #: Convenience constant for the trivial permit verdict.
 ALLOW: Final[Verdict] = Verdict(decision=Decision.ALLOW)
+
+
+def control_failure_substitute(
+    binding: str,
+    reason: HostError,
+    *,
+    index: int = 0,
+    interception_point: InterceptionPoint | None = None,
+) -> tuple[Verdict, str, ControlFailureNotice]:
+    """§6.3 ``on_error: continue``: the allow a wrapper substitutes for a
+    failing registration, the ``substituted_for`` value for its summary
+    entry and the notice it MUST relay to the principal, built in one
+    place so every SDK writes the same bytes. Pure-Python port of the
+    Rust core's ``control_failure_substitute`` FFI helper.
+
+    ``reason`` MUST be one of the three failures ``on_error`` covers
+    (:attr:`HostError.is_control_failure`); ``binding`` MUST be a
+    non-empty payload-free label of at most ``2 * MAX_ID_LEN``
+    characters. A reason outside the covered three is refused: those
+    never continue, and a wrapper gets no helper to make them.
+
+    Returns ``(verdict, substituted_for, notice)``.
+    """
+    if not reason.is_control_failure:
+        raise HostErrorException(
+            HostError.CONTEXT_INVALID,
+            f"request.reason: {reason.value!r} is not a failure on_error covers "
+            "(want host_error:interceptor_failed | host_error:interceptor_timeout | "
+            "host_error:verdict_invalid)",
+        )
+    # Lazy import: declaration.py imports from this module at load time.
+    from agent_hooks.declaration import MAX_ID_LEN
+
+    if not binding or len(binding) > MAX_ID_LEN * 2:
+        raise HostErrorException(
+            HostError.CONTEXT_INVALID,
+            "request.binding: must be a non-empty payload-free label of at most "
+            f"{MAX_ID_LEN * 2} characters",
+        )
+    message = Verdict.control_failure_message(binding, reason)
+    notice = ControlFailureNotice(
+        index=index,
+        binding=binding,
+        reason=reason.value,
+        message=message,
+        interception_point=interception_point,
+    )
+    verdict = Verdict.control_failure_substitute(binding, reason)
+    return verdict, reason.value, notice
 
 
 @dataclass(frozen=True, slots=True)

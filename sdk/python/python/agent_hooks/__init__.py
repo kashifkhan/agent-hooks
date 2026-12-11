@@ -30,7 +30,6 @@ text. This package provides:
 
 from __future__ import annotations
 
-from agent_hooks._core import AgentHooksCoreError
 from agent_hooks._types import (
     ALLOW,
     DECLARATION_VERSION,
@@ -40,6 +39,7 @@ from agent_hooks._types import (
     SUPPORTED_DECLARATION_VERSIONS,
     SUPPORTED_SPEC_VERSIONS,
     SUPPORTED_SPEC_WIRE_VERSIONS,
+    AgentHooksCoreError,
     ControlFailureNotice,
     Decision,
     EnforcementMode,
