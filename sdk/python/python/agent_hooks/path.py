@@ -88,10 +88,13 @@ def apply(target: Any, path: str, value: Any) -> Any:
     # containers (e.g. tuples given for `target` become mutable lists)
     # independent of the caller's objects, matching the isolation the
     # Rust core gives for free by deserializing a fresh `Value` at the
-    # FFI boundary.
-    dumps(target)
-    dumps(value)
+    # FFI boundary. `value` is only round-tripped (and so only needs
+    # `dumps` once) when it becomes the whole return value (bare root);
+    # otherwise it is validated once and assigned by reference, same as
+    # before. `target` is likewise validated by the single `dumps` call
+    # its own round-trip already performs, instead of a separate pass.
     segs = parse(path)
+    dumps(value)
     if not segs:
         return json.loads(dumps(value))
     out = json.loads(dumps(target))

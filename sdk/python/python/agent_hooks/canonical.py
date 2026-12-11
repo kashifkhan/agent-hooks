@@ -26,7 +26,6 @@ import hashlib
 import math
 from typing import Any
 
-from agent_hooks._marshal import dumps
 from agent_hooks._types import HostError, HostErrorException, is_supported_spec_version
 
 #: Largest integer magnitude an IEEE-754 double represents exactly
@@ -99,6 +98,13 @@ _ESCAPES = {
 for _i in range(0x20):
     _ESCAPES.setdefault(chr(_i), f"\\u{_i:04x}")
 
+#: ``str.translate`` table (ordinal -> replacement), built once. A single
+#: C-level pass over ``s`` replaces the Python-level
+#: ``"".join(_ESCAPES.get(c, c) for c in s)`` generator, which is the
+#: dominant cost of canonical JSON serialization for large string values
+#: (every character paid a dict lookup plus a generator-frame step).
+_TRANSLATE_ESCAPES = str.maketrans(_ESCAPES)
+
 
 def _validate_string(s: str) -> None:
     """Fail closed on a lone surrogate code point (not a valid Unicode
@@ -119,7 +125,7 @@ def _encode_string(s: str) -> str:
     """RFC 8259 minimal string escapes: no ASCII-escaping, no solidus
     escaping, non-ASCII emitted as literal UTF-8."""
     _validate_string(s)
-    return '"' + "".join(_ESCAPES.get(c, c) for c in s) + '"'
+    return '"' + s.translate(_TRANSLATE_ESCAPES) + '"'
 
 
 def _format_number(value: float) -> str:
@@ -186,11 +192,11 @@ def canonical_json(value: Any) -> str:
 
     Rejects an integer literal anywhere in ``value`` beyond ±(2**53 - 1)
     (§4.4, §10.2): silently coercing it to a double would rewrite its
-    bytes (non-injective), which §4.4 forbids. ``dumps`` validates the
-    marshalling guard (``allow_nan=False``) without reusing its output;
-    the encoder below walks ``value`` directly.
+    bytes (non-injective), which §4.4 forbids. ``_check_i_json`` enforces
+    the NaN/Infinity/magnitude guards and ``_encode`` raises ``TypeError``
+    for any value it cannot represent, so no separate validation pass
+    over ``value`` is needed before walking it directly.
     """
-    dumps(value)
     _check_i_json(value)
     return _encode(value)
 
