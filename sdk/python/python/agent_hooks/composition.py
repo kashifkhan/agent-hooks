@@ -276,21 +276,16 @@ def with_unions(combined: Verdict, pool: Sequence[Verdict]) -> Verdict:
     """Apply the §7.3 metadata unions to a combined verdict: warnings
     from every verdict in the pool; labels only onto a permit
     combination (§5.4 drops labels when the emission does not
-    proceed). Bypasses ``__post_init__`` like :meth:`Verdict.host_error`
-    — ``combined`` may already carry a reserved ``host_error:*`` reason
-    a synthesized deny bypassed, which a ``dataclasses.replace``
-    round-trip through ``__init__`` would reject."""
+    proceed). ``_host_synthesized=True`` bypasses ``__post_init__``
+    like :meth:`Verdict.host_error` — ``combined`` may already carry a
+    reserved ``host_error:*`` reason a synthesized deny bypassed, which
+    a plain ``dataclasses.replace`` would reject."""
     warnings = tuple(union_warnings(pool)) or combined.warnings
     union_perm = tuple(union_labels(pool)) if combined.decision.permits else ()
     labels = union_perm or combined.result_labels
     if warnings == combined.warnings and labels == combined.result_labels:
         return combined
-    nv = object.__new__(type(combined))
-    for f in ("decision", "reason", "message", "approval", "transform", "evidence"):
-        object.__setattr__(nv, f, getattr(combined, f))
-    object.__setattr__(nv, "warnings", warnings)
-    object.__setattr__(nv, "result_labels", labels)
-    return nv
+    return replace(combined, warnings=warnings, result_labels=labels, _host_synthesized=True)
 
 
 def compose_aggregate(

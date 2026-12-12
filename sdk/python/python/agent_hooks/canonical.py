@@ -111,7 +111,17 @@ def _validate_string(s: str) -> None:
     scalar value, so not representable as UTF-8 text). The Rust core
     rejects these at the JSON-text parse funnel (`host_error:
     context_invalid`); a pure-Python value built directly (bypassing
-    JSON text) needs this explicit check instead."""
+    JSON text) needs this explicit check instead.
+
+    ``s.isascii()`` is a cheap, allocation-free pre-check (a lone
+    surrogate is U+D800-U+DFFF, never ASCII): it lets most strings skip
+    ``s.encode("utf-8")`` entirely, which otherwise materializes a full
+    UTF-8 byte buffer of ``s`` (memray showed this as one of the
+    largest allocation sites in the canonicalizer) purely to discard it
+    immediately on success.
+    """
+    if s.isascii():
+        return
     try:
         s.encode("utf-8")
     except UnicodeEncodeError as exc:

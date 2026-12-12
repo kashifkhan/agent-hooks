@@ -15,7 +15,7 @@ everything that calls back into user code stays in the emitter.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from agent_hooks import canonical
@@ -169,37 +169,25 @@ def payload_free_projection(v: Verdict) -> Verdict:
     ``approval`` members, and truncates free-form messages; everything
     else — the bounded, non-target-derived members — passes through.
 
-    Uses the same ``object.__new__`` bypass as :meth:`Verdict.host_error`:
-    ``v`` may already carry a reserved ``host_error:*`` reason that the
-    normal constructor refuses.
+    Uses ``_host_synthesized=True`` like :meth:`Verdict.host_error`:
+    ``v`` may already carry a reserved ``host_error:*`` reason that a
+    plain ``dataclasses.replace`` would refuse.
     """
     transform = v.transform
-    projected = object.__new__(Verdict)
-    object.__setattr__(projected, "decision", v.decision)
-    object.__setattr__(projected, "reason", v.reason)
-    object.__setattr__(
-        projected, "message", _truncate_message(v.message) if v.message is not None else None
-    )
-    object.__setattr__(
-        projected,
-        "warnings",
-        tuple(
+    return replace(
+        v,
+        message=_truncate_message(v.message) if v.message is not None else None,
+        warnings=tuple(
             Warning(
                 reason=w.reason,
                 message=_truncate_message(w.message) if w.message is not None else None,
             )
             for w in v.warnings
         ),
+        approval={} if v.approval is not None else None,
+        transform=None if transform is None else type(transform)(path=transform.path, value=None),
+        _host_synthesized=True,
     )
-    object.__setattr__(projected, "approval", {} if v.approval is not None else None)
-    object.__setattr__(
-        projected,
-        "transform",
-        None if transform is None else type(transform)(path=transform.path, value=None),
-    )
-    object.__setattr__(projected, "evidence", v.evidence)
-    object.__setattr__(projected, "result_labels", v.result_labels)
-    return projected
 
 
 def _is_context_invalid(v: Verdict) -> bool:

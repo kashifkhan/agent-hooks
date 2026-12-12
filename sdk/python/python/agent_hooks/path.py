@@ -11,11 +11,10 @@ already resolve, mirroring the Rust core exactly (no auto-vivification).
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
-from agent_hooks._marshal import dumps
+from agent_hooks._marshal import normalize
 from agent_hooks._types import HostError, HostErrorException
 
 _ROOT_RE = re.compile(r"^\$(target|policy_target)")
@@ -84,20 +83,26 @@ def apply(target: Any, path: str, value: Any) -> Any:
     grow, the target shape).
     """
     # §4.4 marshalling guard (fail closed on non-finite numbers), and a
-    # JSON round-trip deep copy so `target`/`value` are plain JSON
-    # containers (e.g. tuples given for `target` become mutable lists)
-    # independent of the caller's objects, matching the isolation the
-    # Rust core gives for free by deserializing a fresh `Value` at the
-    # FFI boundary. `value` is only round-tripped (and so only needs
-    # `dumps` once) when it becomes the whole return value (bare root);
-    # otherwise it is validated once and assigned by reference, same as
-    # before. `target` is likewise validated by the single `dumps` call
-    # its own round-trip already performs, instead of a separate pass.
+    # deep copy so `target`/`value` are plain JSON containers (e.g.
+    # tuples given for `target` become mutable lists) independent of
+    # the caller's objects, matching the isolation the Rust core gives
+    # for free by deserializing a fresh `Value` at the FFI boundary.
+    # `normalize()` (agent_hooks._marshal) does this natively instead
+    # of round-tripping through JSON text: a plain string/int/bool is
+    # immutable, so it is returned by reference at zero cost instead of
+    # being re-serialized and re-parsed character by character, which
+    # used to dominate the cost of this function for large payloads.
+    # `value` is only normalized into a fresh copy (and so only needs
+    # `normalize` once) when it becomes the whole return value (bare
+    # root); otherwise it is validated once and assigned by reference,
+    # same as before. `target` is likewise validated by the single
+    # `normalize` call its own copy already performs, instead of a
+    # separate pass.
     segs = parse(path)
-    dumps(value)
+    normalize(value)
     if not segs:
-        return json.loads(dumps(value))
-    out = json.loads(dumps(target))
+        return normalize(value)
+    out = normalize(target)
     cur = out
     for seg in segs[:-1]:
         cur = _step(cur, seg)

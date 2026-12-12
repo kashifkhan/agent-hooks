@@ -809,7 +809,14 @@ class InterceptionEmitter:
         try:
             # §4.4 marshalling guard: a context the wire cannot carry
             # (NaN/Infinity) fails closed before any interceptor runs.
-            dumps(ctx)
+            # The default jcs-sha256 provider's own context_identity()
+            # call below already walks the whole context and rejects
+            # NaN/Infinity as part of that single pass (canonical.py);
+            # this guard only needs to run separately when nothing below
+            # will deep-walk ``ctx`` for us (no identity provider, or a
+            # host-supplied one that is not required to).
+            if self._identity is None or isinstance(self._identity, IdentityProvider):
+                dumps(ctx)
             # §4/§6.3: an invalid envelope is denied before any
             # interceptor or identity provider sees it.
             canonical.validate_envelope(ctx)

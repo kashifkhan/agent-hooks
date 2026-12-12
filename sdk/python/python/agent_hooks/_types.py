@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from enum import StrEnum
 from typing import Any, Final
 
@@ -429,8 +429,22 @@ class Verdict:
     transform: Transform | None = None
     evidence: Evidence | None = None
     result_labels: tuple[str, ...] = ()
+    #: Init-only escape hatch for the host's own synthesized/projected
+    #: verdicts (:meth:`host_error`, :meth:`control_failure_substitute`,
+    #: :meth:`_from_core`, :func:`agent_hooks.composition.with_unions`,
+    #: :func:`agent_hooks.enforce.payload_free_projection`): those may
+    #: legitimately carry a reserved ``host_error:``/``host_warning:``
+    #: prefix (or, for ``_from_core``, reconstruct an already-validated
+    #: shape without re-checking it) that an interceptor's own wire
+    #: output never may. Not a stored field — it only reaches
+    #: :meth:`__post_init__`, so ``dataclasses.replace(...)`` works at
+    #: every call site instead of the ``object.__new__`` bypass this
+    #: replaces.
+    _host_synthesized: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, _host_synthesized: bool) -> None:
+        if _host_synthesized:
+            return
         if self.reason is not None and self.reason.startswith("host_error:"):
             raise ValueError("verdict.reason MUST NOT start with 'host_error:' (§5)")
         for w in self.warnings:
@@ -668,21 +682,19 @@ class Verdict:
     ) -> Verdict:
         """Host-synthesized deny verdict for a §11 failure.
 
-        ``reason`` carries the reserved ``host_error:*`` identifier; this
-        bypasses the interceptor-side prefix check by constructing
-        directly. ``liftable=True`` is the §7.5 ``"approval"`` knob
-        value: the failure is consultable rather than final.
+        ``reason`` carries the reserved ``host_error:*`` identifier;
+        ``_host_synthesized=True`` bypasses the interceptor-side prefix
+        check (§5) that a plain constructor call would otherwise apply.
+        ``liftable=True`` is the §7.5 ``"approval"`` knob value: the
+        failure is consultable rather than final.
         """
-        v = object.__new__(cls)
-        object.__setattr__(v, "decision", Decision.DENY)
-        object.__setattr__(v, "reason", err.value)
-        object.__setattr__(v, "message", message)
-        object.__setattr__(v, "warnings", ())
-        object.__setattr__(v, "approval", {} if liftable else None)
-        object.__setattr__(v, "transform", None)
-        object.__setattr__(v, "evidence", None)
-        object.__setattr__(v, "result_labels", ())
-        return v
+        return cls(
+            decision=Decision.DENY,
+            reason=err.value,
+            message=message,
+            approval={} if liftable else None,
+            _host_synthesized=True,
+        )
 
     @staticmethod
     def control_failure_message(binding: str, reason: HostError) -> str:
@@ -698,30 +710,22 @@ class Verdict:
         whose ``on_error`` is ``continue`` (§6.3.1): decision ``allow``,
         one warning with reason ``host_warning:control_failed``, nothing
         else. ``reason`` MUST be one of the three covered failures
-        (:attr:`HostError.is_control_failure`). Bypasses the
-        interceptor-side reserved-prefix check, like :meth:`host_error`.
+        (:attr:`HostError.is_control_failure`). ``_host_synthesized=True``
+        bypasses the interceptor-side reserved-prefix check, like
+        :meth:`host_error`.
         """
         if not reason.is_control_failure:
             raise ValueError(f"{reason.value} is not a failure on_error covers (§6.3.1)")
-        v = object.__new__(cls)
-        object.__setattr__(v, "decision", Decision.ALLOW)
-        object.__setattr__(v, "reason", None)
-        object.__setattr__(v, "message", None)
-        object.__setattr__(
-            v,
-            "warnings",
-            (
+        return cls(
+            decision=Decision.ALLOW,
+            warnings=(
                 Warning(
                     reason=HostWarning.CONTROL_FAILED.value,
                     message=cls.control_failure_message(binding, reason),
                 ),
             ),
+            _host_synthesized=True,
         )
-        object.__setattr__(v, "approval", None)
-        object.__setattr__(v, "transform", None)
-        object.__setattr__(v, "evidence", None)
-        object.__setattr__(v, "result_labels", ())
-        return v
 
     @property
     def is_control_failure_substitute(self) -> bool:
@@ -744,8 +748,10 @@ class Verdict:
         """Reconstruct from core-emitted JSON without the §5 gate.
 
         The core serializes verdicts permissively (they may carry a
-        host-synthesized ``host_error:*`` reason), so bypass
-        :meth:`from_wire`/``__post_init__`` and construct directly.
+        host-synthesized ``host_error:*`` reason, or shapes
+        :meth:`from_wire` would reject, e.g. ``approval`` on a
+        non-``deny`` decision), so this bypasses ``from_wire``'s parsing
+        *and* ``__post_init__``'s validation via ``_host_synthesized``.
         """
         transform = None
         if vw.get("transform") is not None:
@@ -754,23 +760,20 @@ class Verdict:
         evidence = None
         if vw.get("evidence") is not None:
             evidence = Evidence.from_wire(vw["evidence"])
-        v = object.__new__(cls)
-        object.__setattr__(v, "decision", Decision(vw["decision"]))
-        object.__setattr__(v, "reason", vw.get("reason"))
-        object.__setattr__(v, "message", vw.get("message"))
-        object.__setattr__(
-            v,
-            "warnings",
-            tuple(
+        return cls(
+            decision=Decision(vw["decision"]),
+            reason=vw.get("reason"),
+            message=vw.get("message"),
+            warnings=tuple(
                 Warning(reason=w.get("reason"), message=w.get("message"))
                 for w in vw.get("warnings") or ()
             ),
+            approval=vw.get("approval"),
+            transform=transform,
+            evidence=evidence,
+            result_labels=tuple(vw.get("result_labels") or ()),
+            _host_synthesized=True,
         )
-        object.__setattr__(v, "approval", vw.get("approval"))
-        object.__setattr__(v, "transform", transform)
-        object.__setattr__(v, "evidence", evidence)
-        object.__setattr__(v, "result_labels", tuple(vw.get("result_labels") or ()))
-        return v
 
 
 #: Convenience constant for the trivial permit verdict.
