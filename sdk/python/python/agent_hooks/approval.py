@@ -17,14 +17,14 @@ applies to ``None`` itself.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 from agent_hooks._types import InterceptionPoint, Verdict
 from agent_hooks.context import AgentContext
 
 
-class ApprovalOutcome(str, Enum):
+class ApprovalOutcome(StrEnum):
     APPROVE = "approve"
     REJECT = "reject"
     UNRESOLVED = "unresolved"

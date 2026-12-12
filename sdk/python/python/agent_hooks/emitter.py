@@ -72,16 +72,16 @@ import contextlib
 import copy
 import dataclasses
 import inspect
-import json
 import os
 import re
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from agent_hooks import canonical, composition, enforce
 from agent_hooks import declaration as _declaration
-from agent_hooks._marshal import dumps
+from agent_hooks._marshal import dumps, normalize
 from agent_hooks._types import (
     JCS_SHA256,
     SPEC_VERSION_DRAFT,
@@ -345,7 +345,7 @@ class InterceptionEmitter:
         self._interceptors: list[_Bound] = []
         self._resolver = resolver
         self._mode = mode
-        self._records: list[InterceptionRecord] = []
+        self._records: deque[InterceptionRecord] = deque()
         self._timeout = timeout
         #: §9 resolver bound; the constructor path shares ``timeout``,
         #: a declaration sets ``approval_resolver_ms`` (§7.7.3).
@@ -763,8 +763,8 @@ class InterceptionEmitter:
     def take_records(self) -> list[InterceptionRecord]:
         """Drain the in-memory record buffer (retention stays bounded
         on long-running sessions)."""
-        out = self._records
-        self._records = []
+        out = list(self._records)
+        self._records.clear()
         return out
 
     # -------------------------------------------------------------------------
@@ -924,7 +924,7 @@ class InterceptionEmitter:
                 self._record_sink(record)
         if self._max_records is not None:
             while len(self._records) >= max(self._max_records, 1):
-                self._records.pop(0)
+                self._records.popleft()
                 self._records_dropped += 1
         self._records.append(record)
         return record
@@ -1021,10 +1021,12 @@ class InterceptionEmitter:
         try:
             wire = called.to_wire() if isinstance(called, Verdict) else called
             # §4.4 marshalling guard (fail closed on non-finite numbers),
-            # and a JSON round-trip so e.g. a tuple an interceptor
-            # returned for "warnings" normalizes to a JSON array, as it
-            # would have crossing the old FFI boundary as text.
-            wire = json.loads(dumps(wire))
+            # and type normalization so e.g. a tuple an interceptor
+            # returned for "warnings" becomes a ``list``, as it would
+            # have crossing the old FFI boundary as JSON text — done
+            # directly on the object graph rather than via a JSON-text
+            # round trip (this payload is a verdict, never megabytes).
+            wire = normalize(wire)
             # §5 gate, now a pure-Python re-type-and-validate.
             return _Settled(Verdict.from_wire(wire, self._spec))
         except HostErrorException as e:
@@ -1048,7 +1050,7 @@ class InterceptionEmitter:
                     raw = await asyncio.wait_for(raw, limit)
                 else:
                     raw = await raw
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             return _CallFailure(HostError.INTERCEPTOR_TIMEOUT)
         except Exception as e:  # noqa: BLE001 — fail closed per §6.3
             return _CallFailure(HostError.INTERCEPTOR_FAILED, type(e).__name__)
@@ -1410,7 +1412,7 @@ class InterceptionEmitter:
                     res = await raw
             else:
                 res = raw
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             return Verdict.host_error(HostError.APPROVAL_RESOLVER_FAILED, "timeout"), False
         except Exception as e:  # noqa: BLE001
             return (

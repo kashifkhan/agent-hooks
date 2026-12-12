@@ -37,7 +37,7 @@ import re
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Final
 
 from agent_hooks import canonical
@@ -322,7 +322,7 @@ def _point(value: InterceptionPoint | str) -> InterceptionPoint:
 # ---- errors ------------------------------------------------------------------
 
 
-class DeclarationErrorClass(str, Enum):
+class DeclarationErrorClass(StrEnum):
     """The eleven refusal classes (§7.7.6), in pipeline order. The value
     is the bare class name; :attr:`code` is the namespaced wire code."""
 

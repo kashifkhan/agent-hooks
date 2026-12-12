@@ -11,7 +11,7 @@ interception point that fills L1 and sets ``target``.
 from __future__ import annotations
 
 import itertools
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, TypeAlias
 
 from agent_hooks._types import InterceptionPoint, require_spec_version
@@ -22,7 +22,7 @@ AgentContext: TypeAlias = dict[str, Any]
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class AgentContextBuilder:

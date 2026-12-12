@@ -26,6 +26,7 @@ import os
 import pathlib
 import tempfile
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import Any
 
 from agent_hooks._types import (
@@ -148,7 +149,7 @@ def load_vectors(directory: str | pathlib.Path | None = None) -> list[dict[str, 
         root = files("agent_hooks.ctk") / "vectors"
         vectors = [
             json.loads(f.read_text(encoding="utf-8"))
-            for f in sorted(root.iterdir(), key=lambda f: f.name)
+            for f in sorted(root.iterdir(), key=attrgetter("name"))
             if f.name.startswith("AH-CTK-") and f.name.endswith(".json")
         ]
     else:

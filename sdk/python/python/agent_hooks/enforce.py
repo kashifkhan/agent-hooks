@@ -156,12 +156,11 @@ def _truncate_message(s: str) -> str:
     encoded = s.encode("utf-8")
     if len(encoded) <= _MAX_MESSAGE_BYTES:
         return s
-    end = _MAX_MESSAGE_BYTES
-    while True:
-        try:
-            return encoded[:end].decode("utf-8") + "…"
-        except UnicodeDecodeError:
-            end -= 1
+    # ``encoded`` is a known-valid UTF-8 string sliced at an arbitrary
+    # byte offset, so any decode error is confined to an incomplete
+    # trailing multi-byte sequence; ``errors="ignore"`` drops exactly
+    # that fragment and nothing else.
+    return encoded[:_MAX_MESSAGE_BYTES].decode("utf-8", errors="ignore") + "…"
 
 
 def payload_free_projection(v: Verdict) -> Verdict:

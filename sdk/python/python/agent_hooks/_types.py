@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Final
 
 from agent_hooks.composition import CompositionConfig
@@ -97,7 +97,7 @@ def _require_members(obj: dict[str, Any], allowed: tuple[str, ...]) -> None:
         )
 
 
-class InterceptionPoint(str, Enum):
+class InterceptionPoint(StrEnum):
     """The closed set of agent lifecycle interception points (§3)."""
 
     AGENT_STARTUP = "agent_startup"
@@ -123,7 +123,7 @@ class InterceptionPoint(str, Enum):
         return self in {InterceptionPoint.POST_MODEL_CALL, InterceptionPoint.POST_TOOL_CALL}
 
 
-class Decision(str, Enum):
+class Decision(StrEnum):
     """Verdict decision values (§5.1). Three, closed: ``warn`` is
     ``allow`` + ``warnings[]``; ``escalate`` is ``deny`` + an
     ``approval`` block."""
@@ -142,14 +142,14 @@ class Decision(str, Enum):
         return not self.permits
 
 
-class EnforcementMode(str, Enum):
+class EnforcementMode(StrEnum):
     """Whether the host acts on verdicts (§8)."""
 
     ENFORCE = "enforce"
     EVALUATE_ONLY = "evaluate_only"
 
 
-class HostError(str, Enum):
+class HostError(StrEnum):
     """Reserved ``host_error:*`` reasons a host synthesizes (§11)."""
 
     CONTEXT_INVALID = "host_error:context_invalid"
@@ -221,7 +221,7 @@ class HostErrorException(ValueError):
         super().__init__(f"{host_error.value}: {detail}")
 
 
-class HostWarning(str, Enum):
+class HostWarning(StrEnum):
     """Reserved ``host_warning:*`` reasons a host synthesizes (§11.1,
     ``spec/draft/schema/generated/HostWarningReason.json``). Interceptors MUST NOT emit them;
     the §5 gate refuses such a verdict as ``verdict_invalid``."""
@@ -231,7 +231,7 @@ class HostWarning(str, Enum):
     CONTROL_FAILED = "host_warning:control_failed"
 
 
-class OnError(str, Enum):
+class OnError(StrEnum):
     """What a registration does when its interceptor fails (§6.3.1).
 
     The three covered failures are a raise, a timeout and a §5-invalid

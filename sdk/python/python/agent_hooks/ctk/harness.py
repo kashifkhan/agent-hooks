@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Protocol
 
 from agent_hooks._types import EnforcementMode
@@ -21,7 +21,7 @@ from agent_hooks.declaration import (
 from agent_hooks.interceptor import Interceptor
 
 
-class Capability(str, Enum):
+class Capability(StrEnum):
     """Host-declared capability subset (§3.2)."""
 
     MODEL_CALLS = "model_calls"
@@ -44,7 +44,7 @@ class Capability(str, Enum):
     HOST_DECLARATION = "host_declaration"
 
 
-class RunOutcome(str, Enum):
+class RunOutcome(StrEnum):
     COMPLETED = "completed"
     BLOCKED = "blocked"
     SUSPENDED = "suspended"

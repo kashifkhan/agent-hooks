@@ -161,7 +161,26 @@ def _format_number(value: float) -> str:
     return sign + digits[0] + rest + "e" + ("+" if scientific >= 0 else "") + str(scientific)
 
 
-def _encode(value: Any) -> str:
+def _encode(value: Any, depth: int = 1, path: str = "$") -> str:
+    """§12.3 depth, §10.2 I-JSON (magnitude/finiteness) and §10.1 JCS
+    serialization in one tree walk.
+
+    A payload this module serializes was previously walked up to four
+    times on the happy path (:func:`_check_depth`, :func:`_check_i_json`
+    — twice, once directly and once more inside :func:`canonical_json`
+    — then this function). The checks below are inlined copies of those
+    two functions' logic, reusing their exact error codes/messages/paths,
+    so error reporting for a bad value is unchanged; :func:`_check_depth`
+    and :func:`_check_i_json` themselves stay as-is because
+    ``response.py``/``_types.py`` reuse them standalone, with their own
+    ``host_error``/``message``/``path`` parameterization, outside this
+    serializer.
+    """
+    if depth > MAX_DEPTH:
+        raise HostErrorException(
+            HostError.CONTEXT_INVALID,
+            f"context nests deeper than {MAX_DEPTH} levels, see spec §12.3",
+        )
     if value is None:
         return "null"
     if value is True:
@@ -171,16 +190,49 @@ def _encode(value: Any) -> str:
     if isinstance(value, str):
         return _encode_string(value)
     if isinstance(value, int):
+        if abs(value) > MAX_SAFE_INTEGER:
+            raise HostErrorException(
+                HostError.CONTEXT_INVALID,
+                f"{path}: integer exceeds 2^53; string-encode 64-bit identifiers, see spec §4.4",
+            )
         return _format_number(float(value))
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HostErrorException(
+                HostError.CONTEXT_INVALID,
+                f"{path}: NaN/Infinity is not JSON, see spec §4.4",
+            )
         return _format_number(value)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_encode(v) for v in value) + "]"
+        return (
+            "[" + ",".join(_encode(v, depth + 1, f"{path}[{i}]") for i, v in enumerate(value)) + "]"
+        )
     if isinstance(value, dict):
-        for k in value:
+        ascii_only = True
+        # Validate/recurse in the dict's own (insertion) order first —
+        # matching :func:`_check_i_json`'s traversal order, so a payload
+        # with more than one violation still names the same offending
+        # path it always has — then sort the already-encoded ``(key,
+        # value)`` pairs for the JCS-ordered output. Sorting afterwards
+        # costs the same as sorting ``value.items()`` upfront would.
+        encoded: list[tuple[str, str]] = []
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise HostErrorException(
+                    HostError.CONTEXT_INVALID,
+                    f"{path}: object key {k!r} is not a string, see spec §4.4",
+                )
             _validate_string(k)
-        items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-        body = ",".join(f"{_encode_string(k)}:{_encode(v)}" for k, v in items)
+            ascii_only = ascii_only and k.isascii()
+            encoded.append((k, _encode(v, depth + 1, f"{path}.{k}")))
+        # RFC 8785 §3.2.3 sorts keys by UTF-16 code unit. For BMP text
+        # (every code point <= 0x7F certainly qualifies) Python's native
+        # str order already matches that — encoding every key to
+        # UTF-16-BE just to compare is only needed once a key holds a
+        # supplementary-plane character (surrogate pairs sort lower than
+        # some BMP code units despite their scalar value being higher).
+        encoded.sort(key=None if ascii_only else (lambda kv: kv[0].encode("utf-16-be")))
+        body = ",".join(f'"{k.translate(_TRANSLATE_ESCAPES)}":{v}' for k, v in encoded)
         return "{" + body + "}"
     raise TypeError(f"object of type {type(value).__name__!r} is not JSON serializable")
 
@@ -192,12 +244,11 @@ def canonical_json(value: Any) -> str:
 
     Rejects an integer literal anywhere in ``value`` beyond ±(2**53 - 1)
     (§4.4, §10.2): silently coercing it to a double would rewrite its
-    bytes (non-injective), which §4.4 forbids. ``_check_i_json`` enforces
-    the NaN/Infinity/magnitude guards and ``_encode`` raises ``TypeError``
+    bytes (non-injective), which §4.4 forbids. ``_encode`` enforces the
+    NaN/Infinity/magnitude/depth guards inline and raises ``TypeError``
     for any value it cannot represent, so no separate validation pass
     over ``value`` is needed before walking it directly.
     """
-    _check_i_json(value)
     return _encode(value)
 
 
@@ -371,7 +422,11 @@ def context_identity(ctx: dict[str, Any]) -> str:
     """
     validate_envelope(ctx)
     preimage = _project_preimage(ctx)
+    # A dedicated depth pass stays separate (rather than also folding
+    # into ``_encode``'s per-node check below) so a payload that is both
+    # too deep *and* I-JSON-invalid still reports the depth violation —
+    # matching this function's original two-pass behavior, where the
+    # depth walk ran to completion before the I-JSON walk ever started.
     _check_depth(preimage)
-    _check_i_json(preimage)
     canonical = canonical_json(preimage)
     return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()

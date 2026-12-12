@@ -119,7 +119,7 @@ class ScriptedManagedInterceptor:
                 return ManagedInterceptorOutcome.of_verdict({"decision": "allow"})
             try:
                 await asyncio.wait_for(asyncio.sleep(HANG_GRACE), bound)
-            except (TimeoutError, asyncio.TimeoutError):
+            except TimeoutError:
                 return ManagedInterceptorOutcome.timeout()
             return ManagedInterceptorOutcome.of_verdict({"decision": "allow"})
         if fault == "cancel":

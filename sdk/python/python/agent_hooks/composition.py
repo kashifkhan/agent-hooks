@@ -17,14 +17,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent_hooks._types import Verdict, VerdictSummary, Warning
 
 
-class CompositionProfile(str, Enum):
+class CompositionProfile(StrEnum):
     """The closed profile set (§7.2)."""
 
     SEQUENTIAL_FIRST_DENY = "sequential/first_deny"
@@ -42,7 +42,7 @@ class CompositionProfile(str, Enum):
         }
 
 
-class OnApproval(str, Enum):
+class OnApproval(StrEnum):
     """``sequential/first_deny`` knob (§7.4): what a permit resolution
     does to the rest of the fold."""
 
@@ -54,7 +54,7 @@ class OnApproval(str, Enum):
     RESUME = "resume"
 
 
-class SynthesisPolicy(str, Enum):
+class SynthesisPolicy(StrEnum):
     """``"deny" | "approval"`` knob value (§7.5): synthesize a plain
     deny, or a liftable one and consult the seam."""
 
@@ -239,26 +239,16 @@ def all_denies_liftable(verdicts: Sequence[Verdict]) -> bool:
 def union_warnings(verdicts: Sequence[Verdict]) -> list[Warning]:
     """First-seen-ordered union of ``warnings`` from every verdict
     (§7.3)."""
-    out: list[Warning] = []
-    for v in verdicts:
-        for w in v.warnings:
-            if w not in out:
-                out.append(w)
-    return out
+    return list(dict.fromkeys(w for v in verdicts for w in v.warnings))
 
 
 def union_labels(verdicts: Sequence[Verdict]) -> list[str]:
     """First-seen-ordered union of ``result_labels`` from every
     **permit** verdict (§7.3; §5.4 drops labels when the emission does
     not proceed)."""
-    out: list[str] = []
-    for v in verdicts:
-        if not v.decision.permits:
-            continue
-        for label in v.result_labels:
-            if label not in out:
-                out.append(label)
-    return out
+    return list(
+        dict.fromkeys(label for v in verdicts if v.decision.permits for label in v.result_labels)
+    )
 
 
 def summaries(verdicts: Sequence[Verdict]) -> list[VerdictSummary]:
